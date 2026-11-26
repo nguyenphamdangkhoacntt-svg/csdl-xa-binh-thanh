@@ -182,7 +182,7 @@ function renderTable() {
           shownHeadings.add(code);
           rows.push(`<tr><td class="code">${esc(code)}</td><td colspan="6"><strong>${esc(heading.name)}</strong></td></tr>`);
         }
-        rows.push(`<tr><td class="code">${esc(i.code)}</td><td class="name">${esc(i.name)}</td><td><span class="pill ${cclass(i.category)}">${esc(normalizeCategory(i.category))}</span></td><td class="owner">${esc(i.unit || "Chưa xác định")}<em>${esc(i.unitStatus || "")}</em></td><td class="num">${num(i.quantity)}</td><td style="white-space:nowrap">${esc(i.updated || "—")}</td><td><button class="btn small" data-code="${esc(i.code)}">Xem</button></td></tr>`);
+        rows.push(`<tr><td class="code">${esc(i.code)}</td><td class="name">${esc(i.name)}</td><td><span class="pill ${cclass(i.category)}">${esc(normalizeCategory(i.category))}</span></td><td class="owner">${esc(i.unit || "Chưa xác định")}</td><td class="num">${num(i.quantity)}</td><td style="white-space:nowrap">${esc(i.updated || "—")}</td><td><button class="btn small" data-code="${esc(i.code)}">Xem</button></td></tr>`);
         return rows.join("");
       })
       .join("") || '<tr><td colspan="7">Không có dữ liệu phù hợp.</td></tr>';
@@ -196,7 +196,7 @@ function detail(code) {
   if (!i) return;
   $("detailName").textContent = i.code + " · " + i.name;
   $("detailContent").innerHTML =
-    `<p><b>Phân loại:</b> ${esc(i.category || "Chưa phân loại")}</p><p><b>Đơn vị phụ trách:</b> ${esc(i.unit || "Chưa xác định")}</p><p><b>Trạng thái phân công:</b> ${esc(i.unitStatus || "")}</p><p><b>Số lượng xã Bình Thành:</b> ${num(i.quantity)}</p><p><b>Ngày cập nhật:</b> ${esc(i.updated || "Không có")}</p>${i.note ? "<p><b>Ghi chú:</b> " + esc(i.note) + "</p>" : ""}`;
+    `<p><b>Phân loại:</b> ${esc(i.category || "Chưa phân loại")}</p><p><b>Đơn vị phụ trách:</b> ${esc(i.unit || "Chưa xác định")}</p><p><b>Số lượng xã Bình Thành:</b> ${num(i.quantity)}</p><p><b>Ngày cập nhật:</b> ${esc(i.updated || "Không có")}</p>${i.note ? "<p><b>Ghi chú:</b> " + esc(i.note) + "</p>" : ""}`;
   $("detailModal").classList.add("show");
 }
 async function showAdmin() {
@@ -520,14 +520,13 @@ $("exportCsvBtn").onclick = async () => {
       { width: 52 }, // Tên dữ liệu
       { width: 20 }, // Phân loại
       { width: 38 }, // Đơn vị
-      { width: 43 }, // Trạng thái phân công
       { width: 16 }, // Số lượng
       { width: 21 }, // Ngày cập nhật
       { width: 20 }, // Tình trạng dữ liệu
     ];
 
     // Tiêu đề chính
-    ws.mergeCells("A1:I1");
+    ws.mergeCells("A1:H1");
     const title = ws.getCell("A1");
     title.value = "ỦY BAN NHÂN DÂN XÃ BÌNH THÀNH";
     title.font = {
@@ -547,7 +546,7 @@ $("exportCsvBtn").onclick = async () => {
     };
     ws.getRow(1).height = 32;
 
-    ws.mergeCells("A2:I2");
+    ws.mergeCells("A2:H2");
     const reportTitle = ws.getCell("A2");
     reportTitle.value = "DANH MỤC THEO DÕI CẬP NHẬT CƠ SỞ DỮ LIỆU CẤP XÃ";
     reportTitle.font = {
@@ -562,7 +561,7 @@ $("exportCsvBtn").onclick = async () => {
     };
     ws.getRow(2).height = 31;
 
-    ws.mergeCells("A3:I3");
+    ws.mergeCells("A3:H3");
     ws.getCell("A3").value =
       "Ngày báo cáo: " + (DATA.meta.reportDate || "Chưa xác định");
     ws.getCell("A3").alignment = {
@@ -574,7 +573,7 @@ $("exportCsvBtn").onclick = async () => {
       italic: true,
     };
 
-    ws.mergeCells("A4:I4");
+    ws.mergeCells("A4:H4");
     ws.getCell("A4").value =
       "Tổng số dòng xuất: " +
       filtered.length.toLocaleString("vi-VN") +
@@ -596,7 +595,6 @@ $("exportCsvBtn").onclick = async () => {
       "Tên dữ liệu",
       "Phân loại",
       "Đơn vị phụ trách",
-      "Trạng thái phân công",
       "Số lượng xã",
       "Ngày cập nhật",
       "Tình trạng dữ liệu",
@@ -644,7 +642,6 @@ $("exportCsvBtn").onclick = async () => {
         i.name || "",
         normalizeCategory(i.category),
         i.unit || "Chưa xác định",
-        i.unitStatus || "",
         typeof i.quantity === "number" ? i.quantity : null,
         i.updated || "",
         hasData ? "Đã có dữ liệu" : "Chưa có dữ liệu",
@@ -684,7 +681,7 @@ $("exportCsvBtn").onclick = async () => {
       row.getCell(2).numFmt = "@";
 
       // Căn giữa
-      [1, 2, 4, 8, 9].forEach((col) => {
+      [1, 2, 4, 7, 8].forEach((col) => {
         row.getCell(col).alignment = {
           horizontal: "center",
           vertical: "middle",
@@ -693,8 +690,8 @@ $("exportCsvBtn").onclick = async () => {
       });
 
       // Định dạng số lượng
-      row.getCell(7).numFmt = "#,##0";
-      row.getCell(7).alignment = {
+      row.getCell(6).numFmt = "#,##0";
+      row.getCell(6).alignment = {
         horizontal: "right",
         vertical: "middle",
       };
@@ -717,7 +714,7 @@ $("exportCsvBtn").onclick = async () => {
       }
 
       // Tình trạng dữ liệu
-      const status = row.getCell(9);
+      const status = row.getCell(8);
       status.font = {
         name: "Times New Roman",
         size: 11,
@@ -733,12 +730,12 @@ $("exportCsvBtn").onclick = async () => {
     // Bộ lọc tại hàng tiêu đề
     ws.autoFilter = {
       from: "A6",
-      to: "I" + endRow,
+      to: "H" + endRow,
     };
 
     // In lặp lại tiêu đề bảng
     ws.pageSetup.printTitlesRow = "1:6";
-    ws.pageSetup.printArea = "A1:I" + endRow;
+    ws.pageSetup.printArea = "A1:H" + endRow;
 
     ws.headerFooter.oddFooter = "UBND xã Bình Thành - Trang &P / &N";
 
