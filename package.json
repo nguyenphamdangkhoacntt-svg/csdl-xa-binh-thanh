@@ -2,7 +2,7 @@
   "name": "csdl-binh-thanh",
   "version": "1.0.0",
   "private": true,
-  "description": "Website báo cáo CSDL xã Bình Thành - Node.js và SQLite, không cần npm install",
+  "description": "Website bao cao CSDL xa Binh Thanh - Node.js va PostgreSQL",
   "scripts": {
     "start": "node server.js"
   },
@@ -11,5 +11,8 @@
   },
   "optionalDependencies": {
     "playwright": "^1.59.0"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

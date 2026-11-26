@@ -2,92 +2,25 @@
 const http = require("node:http"),
   fs = require("node:fs"),
   path = require("node:path"),
-  os = require("node:os"),
   crypto = require("node:crypto");
-const { DatabaseSync } = require("node:sqlite");
+const { database, transaction, rows: queryRows, insertRows, itemColumns, initializeDatabase } = require("./postgres");
 const { parseStats, readXlsx } = require("./xlsx-reader");
 const envFile = path.join(__dirname, ".env");
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 const PORT = Number(process.env.PORT || 3000),
   HOST = process.env.HOST || "127.0.0.1";
 const ROOT = __dirname;
-const storageDir = path.join(ROOT, "storage");
-const bundledDatabase = path.join(storageDir, "csdl.sqlite");
-let databasePath = bundledDatabase;
-if (process.env.VERCEL === "1") {
-  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "csdl-"));
-  databasePath = path.join(runtimeDir, "csdl.sqlite");
-  if (fs.existsSync(bundledDatabase)) {
-    fs.copyFileSync(bundledDatabase, databasePath);
-    // The bundled WAL may hold committed rows that are absent from the database file.
-    const bundledWal = path.join(storageDir, "csdl.sqlite-wal");
-    if (fs.existsSync(bundledWal)) fs.copyFileSync(bundledWal, databasePath + "-wal");
-  }
-} else {
-  fs.mkdirSync(storageDir, { recursive: true });
+let databaseReady;
+function ensureDatabase() {
+  databaseReady ??= Promise.resolve().then(() => {
+    const seed = JSON.parse(fs.readFileSync(path.join(ROOT, "seed.json"), "utf8"));
+    return initializeDatabase(seed);
+  }).catch((error) => {
+    databaseReady = null;
+    throw error;
+  });
+  return databaseReady;
 }
-const db = new DatabaseSync(databasePath);
-db.exec(
-  `PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS items(code TEXT PRIMARY KEY,name TEXT NOT NULL,quantity REAL,updated TEXT,category TEXT,unit TEXT,unitStatus TEXT,note TEXT,level INTEGER); CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS imports(id INTEGER PRIMARY KEY AUTOINCREMENT,at TEXT NOT NULL,filename TEXT NOT NULL,matched INTEGER NOT NULL,unknown TEXT NOT NULL,report_date TEXT NOT NULL);`,
-);
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS household_records (
-    id_hash TEXT PRIMARY KEY,
-    hamlet_key TEXT NOT NULL,
-    hamlet_name TEXT NOT NULL,
-    updated TEXT
-  );
-
-  CREATE TABLE IF NOT EXISTS household_collector_counts (
-    name TEXT PRIMARY KEY,
-    quantity INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS household_targets (
-    hamlet_key TEXT PRIMARY KEY,
-    hamlet_name TEXT NOT NULL,
-    target INTEGER NOT NULL CHECK(target >= 0)
-  );
-`);
-
-// Giữ lịch sử các mã cũ nhưng chỉ hiển thị mã có trong bản Excel nhập gần nhất.
-if (!db.prepare("PRAGMA table_info(items)").all().some((c) => c.name === "active")) {
-  db.exec("ALTER TABLE items ADD COLUMN active INTEGER NOT NULL DEFAULT 1");
-}
-
-const seed = JSON.parse(fs.readFileSync(path.join(ROOT, "seed.json"), "utf8"));
-if (db.prepare("SELECT count(*) AS c FROM items").get().c === 0) {
-  db.exec("BEGIN");
-  try {
-    let add = db.prepare(
-      "INSERT INTO items(code,name,quantity,updated,category,unit,unitStatus,note,level) VALUES(?,?,?,?,?,?,?,?,?)",
-    );
-    for (let i of seed.items)
-      add.run(
-        i.code,
-        i.name,
-        i.quantity,
-        i.updated,
-        i.category,
-        i.unit,
-        i.unitStatus,
-        i.note,
-        i.level,
-      );
-    for (let [k, v] of Object.entries(seed.meta))
-      db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)").run(
-        k,
-        String(v),
-      );
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
-}
-const sessions = new Map(),
-  TOKEN_SECRET = crypto.randomBytes(32).toString("hex");
 
 const ADMIN_PASS = process.env.ADMIN_PASSWORD || "BinhThanh@2026";
 const json = (res, status, data) => {
@@ -122,35 +55,32 @@ const getToken = (req) =>
     .map((s) => s.trim())
     .find((x) => x.startsWith("csdl_session="))
     ?.split("=")[1];
-const authorized = (req) => {
-  let t = getToken(req);
-  return !!t && sessions.has(t) && sessions.get(t) > Date.now();
-};
-const guard = (req, res) => {
-  if (!authorized(req)) {
-    json(res, 401, { error: "Cần đăng nhập quản trị" });
-    return false;
-  }
-  return true;
-};
-const meta = () =>
-  Object.fromEntries(
-    db
-      .prepare("SELECT key,value FROM meta")
-      .all()
-      .map((x) => [x.key, x.value]),
-  );
-function data() {
-  return {
-    meta: meta(),
-    items: db.prepare("SELECT * FROM items WHERE active = 1 ORDER BY rowid").all(),
-  };
+const sessionHash = (token) => crypto.createHash("sha256").update(token).digest("hex");
+async function authorized(req) {
+  const token = getToken(req);
+  if (!token) return false;
+  await ensureDatabase();
+  return (await queryRows(database(), "SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > now()", [sessionHash(token)])).length > 0;
 }
-function setMeta(k, v) {
-  db.prepare(
-    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-  ).run(k, v);
+async function guard(req, res) {
+  if (await authorized(req)) return true;
+  json(res, 401, { error: "Cần đăng nhập quản trị" });
+  return false;
 }
+async function meta(client) {
+  return Object.fromEntries((await queryRows(client, "SELECT key,value FROM meta")).map(({ key, value }) => [key, value]));
+}
+async function data() {
+  await ensureDatabase();
+  return transaction(async (client) => ({
+    meta: await meta(client),
+    items: await queryRows(client, 'SELECT code, name, quantity, updated, category, unit, "unitStatus", note, level, active FROM items WHERE active = 1 ORDER BY position'),
+  }), true);
+}
+async function setMeta(client, key, value) {
+  await client.query("INSERT INTO meta(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key,value]);
+}
+
 const basename = (s) =>
   path
     .basename(String(s || "import.xlsx"))
@@ -225,117 +155,55 @@ async function fetchStats() {
   return { items, reportDate: payload.reportDate.trim() };
 }
 
-function importStats(result, filename) {
-
-  const existingRows = db.prepare("SELECT code, name FROM items").all();
-
-  const existing = new Map(existingRows.map((i) => [i.code, i]));
-
-  const matched = result.items.filter((i) => existing.has(i.code));
-
-  const newItems = result.items.filter((i) => !existing.has(i.code));
-
-  if (matched.length < 100) {
-    throw Error("Quá ít mã khớp với cơ sở dữ liệu. Kiểm tra nguồn thống kê.");
-  }
-
-  const classifiedCount = result.items.filter((i) =>
-    normalizeStatsCategory(i.categoryFromExcel),
-  ).length;
-
-  if (classifiedCount < 100) {
+async function importStats(result, filename) {
+  if (result.items.filter((item) => normalizeStatsCategory(item.categoryFromExcel)).length < 100) {
     throw Error("Nguồn thống kê thiếu dữ liệu phân loại.");
   }
+  return transaction(async (client) => {
+    const existing = new Map((await queryRows(client, "SELECT code, name FROM items")).map((item) => [item.code, item]));
+    const matched = result.items.filter((item) => existing.has(item.code));
+    const newItems = result.items.filter((item) => !existing.has(item.code));
+    if (matched.length < 100) throw Error("Quá ít mã khớp với cơ sở dữ liệu. Kiểm tra nguồn thống kê.");
 
-  // Cảnh báo các mã có tên thay đổi
-  const changedNames = matched.filter(
-    (i) => String(existing.get(i.code).name).trim() !== String(i.name).trim(),
-  );
-
-  db.exec("BEGIN IMMEDIATE");
-
-  try {
-    // Lưu lịch sử các mã vắng mặt trong bản thống kê mới.
-    db.prepare("UPDATE items SET active = 0").run();
-
-    const update = db.prepare(`
-      UPDATE items
-      SET name = ?,
-          quantity = ?,
-          updated = ?,
-          category = ?,
-          active = 1
-      WHERE code = ?
-    `);
-
-    // Không thay đổi unit, unitStatus, note
-    for (const i of matched) {
-      update.run(
-        i.name,
-        i.quantity,
-        i.updated,
-        normalizeStatsCategory(i.categoryFromExcel),
-        i.code,
-      );
-    }
-
-    const insert = db.prepare(`
-      INSERT INTO items (
-        code, name, quantity, updated,
-        category, unit, unitStatus, note, level, active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-    `);
-
-    for (const i of newItems) {
-      insert.run(
-        i.code,
-        i.name,
-        i.quantity,
-        i.updated,
-        normalizeStatsCategory(i.categoryFromExcel),
-        "Chưa phân công",
-        "Chờ phân công đơn vị phụ trách",
-        "Mã mới từ nguồn thống kê",
-        i.code.split(".").length,
-      );
-    }
-
-    setMeta("source", filename);
-    setMeta("reportDate", result.reportDate);
+    await client.query("UPDATE items SET active = 0");
+    const updates = matched.map(({ code, name, quantity, updated, categoryFromExcel }) =>
+      ({ code, name, quantity, updated, category: normalizeStatsCategory(categoryFromExcel) }),
+    );
+    await client.query(
+      "UPDATE items AS i SET name = v.name, quantity = v.quantity, updated = v.updated, category = v.category, active = 1 " +
+      "FROM jsonb_to_recordset($1::jsonb) AS v(code text, name text, quantity double precision, updated text, category text) " +
+      "WHERE i.code = v.code", [JSON.stringify(updates)],
+    );
+    await insertRows(client, "items", itemColumns, newItems.map((item) => ({
+      ...item,
+      category: normalizeStatsCategory(item.categoryFromExcel),
+      unit: "Chưa phân công",
+      unitStatus: "Chờ phân công đơn vị phụ trách",
+      note: "Mã mới từ nguồn thống kê",
+      level: item.code.split(".").length,
+      active: 1,
+    })));
 
     const at = new Date().toISOString();
-    setMeta("lastImportedAt", at);
-
-    db.prepare(
-      `
-      INSERT INTO imports (
-        at, filename, matched, unknown, report_date
-      ) VALUES (?, ?, ?, ?, ?)
-    `,
-    ).run(
-      at,
-      filename,
-      matched.length,
-      newItems.map((i) => i.code).join(","),
-      result.reportDate,
+    const unknown = newItems.map((item) => item.code);
+    await setMeta(client, "source", filename);
+    await setMeta(client, "reportDate", result.reportDate);
+    await setMeta(client, "lastImportedAt", at);
+    await client.query(
+      "INSERT INTO imports (at, filename, matched, unknown, report_date) VALUES ($1,$2,$3,$4,$5)",
+      [at, filename, matched.length, unknown.join(","), result.reportDate],
     );
-
-    db.exec("COMMIT");
-
     return {
       matched: matched.length,
       added: newItems.length,
-      renamed: changedNames.map((i) => i.code),
-      unknown: newItems.map((i) => i.code),
+      renamed: matched.filter((item) => existing.get(item.code).name.trim() !== item.name.trim()).map((item) => item.code),
+      unknown,
       reportDate: result.reportDate,
     };
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
+  });
 }
 
-function importOwners(rows, filename) {
+async function importOwners(rows, filename) {
   let mappings = [];
   for (let r of rows.slice(1)) {
     let code = String(r[0] ?? "").trim(),
@@ -345,36 +213,22 @@ function importOwners(rows, filename) {
   }
   if (!mappings.length)
     throw Error("Không tìm thấy cột mã chỉ tiêu và đơn vị chủ trì");
-  let affected = 0;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    let all = db.prepare("SELECT code FROM items WHERE active = 1").all();
-    let stmt = db.prepare(
-      "UPDATE items SET unit=?,unitStatus=?,note=CASE WHEN ?<>'' THEN ? ELSE note END WHERE code=?",
-    );
-    for (let m of mappings) {
-      for (let i of all) {
-        if (i.code === m.code || i.code.startsWith(m.code + ".")) {
-          stmt.run(
-            m.unit,
-            "Theo bảng phân công do quản trị import - cần đối chiếu phê duyệt",
-            m.note,
-            m.note,
-            i.code,
-          );
-          affected++;
-        }
-      }
+  return transaction(async (client) => {
+    let affected = 0;
+    for (const { code, unit, note } of mappings) {
+      const result = await client.query(
+        `UPDATE items SET unit = $1, "unitStatus" = $2, note = COALESCE(NULLIF($3, ''), note)
+         WHERE active = 1 AND (code = $4 OR code LIKE $4 || '.%')`,
+        [unit, "Theo bảng phân công do quản trị import - cần đối chiếu phê duyệt", note, code],
+      );
+      affected += result.rowCount;
     }
     if (!affected) throw Error("Không tìm thấy mã phân công khớp với dữ liệu");
-    setMeta("ownershipSource", "Bảng phân công import: " + filename);
-    db.exec("COMMIT");
+    await setMeta(client, "ownershipSource", "Bảng phân công import: " + filename);
     return { affected, mappings: mappings.length };
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
+  });
 }
+
 function parseCsv(s) {
   let lines = [],
     row = [],
@@ -432,7 +286,7 @@ function importHouseholds(buffer) {
   );
 }
 
-function replaceHouseholds(rows, source = "excel") {
+async function replaceHouseholds(rows, source = "excel") {
   const records = new Map();
   const collectorCounts = new Map();
   let skipped = 0,
@@ -479,35 +333,17 @@ function replaceHouseholds(rows, source = "excel") {
     throw Error("Không có hộ hợp lệ. Kiểm tra cột ID và Ấp.");
   }
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.exec("DELETE FROM household_records");
-
-    const insert = db.prepare(`
-      INSERT INTO household_records
-      (id_hash, hamlet_key, hamlet_name, updated)
-      VALUES (?, ?, ?, ?)
-    `);
-
-    for (const r of records.values()) {
-      insert.run(r.hash, r.key, r.name, r.updated);
-    }
-
-    db.exec("DELETE FROM household_collector_counts");
-    const insertCollector = db.prepare(
-      "INSERT INTO household_collector_counts (name, quantity) VALUES (?, ?)",
+  await ensureDatabase();
+  await transaction(async (client) => {
+    await client.query("DELETE FROM household_records");
+    await insertRows(client, "household_records", ["id_hash", "hamlet_key", "hamlet_name", "updated"],
+      [...records.values()].map(({ hash, key, name, updated }) => ({ id_hash: hash, hamlet_key: key, hamlet_name: name, updated })),
     );
-    for (const { name, quantity } of collectorCounts.values()) {
-      insertCollector.run(name, quantity);
-    }
-
-    setMeta("householdSource", source);
-    setMeta("householdImportedAt", new Date().toISOString());
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
-  }
+    await client.query("DELETE FROM household_collector_counts");
+    await insertRows(client, "household_collector_counts", ["name", "quantity"], [...collectorCounts.values()]);
+    await setMeta(client, "householdSource", source);
+    await setMeta(client, "householdImportedAt", new Date().toISOString());
+  });
 
   return {
     imported: records.size,
@@ -736,20 +572,16 @@ function startHouseholdAutoSync() {
   void run();
 }
 
-function householdSummary() {
-  const collected = db
-    .prepare(
-      `
-    SELECT hamlet_key, MAX(hamlet_name) AS name,
-           COUNT(*) AS collected,
-           MAX(updated) AS lastUpdated
-    FROM household_records
-    GROUP BY hamlet_key
-  `,
-    )
-    .all();
-
-  const targets = db.prepare("SELECT * FROM household_targets").all();
+async function householdSummary() {
+  await ensureDatabase();
+  const { collected, targets, importedAt } = await transaction(async (client) => ({
+    collected: await queryRows(client,
+      'SELECT hamlet_key, MAX(hamlet_name) AS name, COUNT(*)::int AS collected, MAX(updated) AS "lastUpdated" ' +
+      "FROM household_records GROUP BY hamlet_key",
+    ),
+    targets: await queryRows(client, "SELECT * FROM household_targets"),
+    importedAt: (await meta(client)).householdImportedAt || null,
+  }), true);
 
   const byKey = new Map();
 
@@ -803,28 +635,30 @@ function householdSummary() {
     remaining:
       totalTarget === null ? null : Math.max(0, totalTarget - totalCollected),
     percent: totalTarget > 0 ? (totalCollected / totalTarget) * 100 : null,
-    importedAt: meta().householdImportedAt || null,
+    importedAt,
   };
 }
 
-function serve(req, res) {
+async function serve(req, res) {
   let u = new URL(req.url, "http://localhost"),
     p = u.pathname;
-  if (p === "/api/data" && req.method === "GET") return json(res, 200, data());
+  if (p === "/api/data" && req.method === "GET") return json(res, 200, await data());
   if (p === "/api/session" && req.method === "GET")
     return json(res, 200, {
-      admin: authorized(req),
+      admin: await authorized(req),
       statsApiConfigured: Boolean(process.env.STATS_API_URL?.trim()),
     });
   if (p === "/api/login" && req.method === "POST")
-    return readBody(req, 5000).then((b) => {
+    return readBody(req, 5000).then(async (b) => {
       let input = JSON.parse(b.toString());
       let a = Buffer.from(String(input.password || "")),
         bpass = Buffer.from(ADMIN_PASS);
       if (a.length !== bpass.length || !crypto.timingSafeEqual(a, bpass))
         return json(res, 401, { error: "Mật khẩu không đúng" });
       let token = crypto.randomBytes(32).toString("hex");
-      sessions.set(token, Date.now() + 8 * 3600e3);
+      await ensureDatabase();
+      await database().query("DELETE FROM admin_sessions WHERE expires_at <= now()");
+      await database().query("INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, now() + interval '8 hours')", [sessionHash(token)]);
       res.setHeader(
         "Set-Cookie",
         `csdl_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`,
@@ -832,7 +666,11 @@ function serve(req, res) {
       json(res, 200, { ok: true });
     });
   if (p === "/api/logout" && req.method === "POST") {
-    sessions.delete(getToken(req));
+    const token = getToken(req);
+    if (token) {
+      await ensureDatabase();
+      await database().query("DELETE FROM admin_sessions WHERE token_hash = $1", [sessionHash(token)]);
+    }
     res.setHeader(
       "Set-Cookie",
       "csdl_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
@@ -840,18 +678,16 @@ function serve(req, res) {
     return json(res, 200, { ok: true });
   }
   if (p === "/api/import/stats/sync" && req.method === "POST") {
-    if (!guard(req, res)) return;
-    return fetchStats().then((result) =>
-      json(res, 200, importStats(result, "API thống kê")),
-    );
+    if (!(await guard(req, res))) return;
+    return json(res, 200, await importStats(await fetchStats(), "API thống kê"));
   }
   if (p === "/api/import/stats" && req.method === "POST") {
-    if (!guard(req, res)) return;
-    return readBody(req).then((b) =>
+    if (!(await guard(req, res))) return;
+    return readBody(req).then(async (b) =>
       json(
         res,
         200,
-        importStats(
+        await importStats(
           parseStats(b),
           basename(
             decodeURIComponent(req.headers["x-filename"] || "import.xlsx"),
@@ -861,20 +697,20 @@ function serve(req, res) {
     );
   }
   if (p === "/api/import/owners" && req.method === "POST") {
-    if (!guard(req, res)) return;
-    return readBody(req).then((b) => {
+    if (!(await guard(req, res))) return;
+    return readBody(req).then(async (b) => {
       let filename = basename(
           decodeURIComponent(req.headers["x-filename"] || "phan_cong.csv"),
         ),
         rows = filename.toLowerCase().endsWith(".csv")
           ? parseCsv(b.toString("utf8"))
           : readXlsx(b);
-      json(res, 200, importOwners(rows, filename));
+      json(res, 200, await importOwners(rows, filename));
     });
   }
 
   if (p === "/api/households" && req.method === "GET") {
-    return json(res, 200, householdSummary());
+    return json(res, 200, await householdSummary());
   }
 
   if (p === "/api/import/households/sync/status" && req.method === "GET") {
@@ -893,29 +729,32 @@ function serve(req, res) {
     return syncHouseholds().then((result) => json(res, 200, result));
   }
   if (p === "/api/import/households" && req.method === "POST") {
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
 
-    return readBody(req).then((b) => {
+    return readBody(req).then(async (b) => {
       if (householdSyncTask) throw Error("Đang đồng bộ hộ gia đình từ API.");
-      json(res, 200, importHouseholds(b));
+      json(res, 200, await importHouseholds(b));
     });
   }
 
   if (p === "/api/households/collectors" && req.method === "GET") {
-    const available = meta().householdSource === "api";
-    if (!available) return json(res, 200, { available, collectors: [], unassigned: 0 });
-    const collectors = db.prepare(
-      "SELECT name, quantity FROM household_collector_counts ORDER BY quantity DESC",
-    ).all().sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name, "vi"));
-    const total = db.prepare("SELECT COUNT(*) AS total FROM household_records").get().total;
-    const unassigned = total - collectors.reduce((sum, row) => sum + row.quantity, 0);
-    return json(res, 200, { available, collectors, unassigned });
+    await ensureDatabase();
+    const summary = await transaction(async (client) => {
+      const available = (await meta(client)).householdSource === "api";
+      if (!available) return { available, collectors: [], unassigned: 0 };
+      const collectors = await queryRows(client, "SELECT name, quantity FROM household_collector_counts");
+      collectors.sort((a, b) => b.quantity - a.quantity || a.name.localeCompare(b.name, "vi"));
+      const [{ total }] = await queryRows(client, "SELECT COUNT(*)::int AS total FROM household_records");
+      const unassigned = total - collectors.reduce((sum, row) => sum + row.quantity, 0);
+      return { available, collectors, unassigned };
+    }, true);
+    return json(res, 200, summary);
   }
 
   if (p === "/api/households/targets" && req.method === "POST") {
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
 
-    return readBody(req, 50000).then((b) => {
+    return readBody(req, 50000).then(async (b) => {
       const body = JSON.parse(b.toString());
       const rows = body.targets;
 
@@ -942,36 +781,23 @@ function serve(req, res) {
         return { key, name, total };
       });
 
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        db.exec("DELETE FROM household_targets");
-
-        const stmt = db.prepare(`
-          INSERT INTO household_targets
-          (hamlet_key, hamlet_name, target)
-          VALUES (?, ?, ?)
-        `);
-
-        for (const t of targets) {
-          stmt.run(t.key, t.name, t.total);
-        }
-
-        db.exec("COMMIT");
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
-      }
+      await transaction(async (client) => {
+        await client.query("DELETE FROM household_targets");
+        await insertRows(client, "household_targets", ["hamlet_key", "hamlet_name", "target"],
+          targets.map(({ key, name, total }) => ({ hamlet_key: key, hamlet_name: name, target: total })),
+        );
+      });
 
       json(res, 200, { saved: targets.length });
     });
   }
 
   if (p === "/api/history" && req.method === "GET") {
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     return json(
       res,
       200,
-      db.prepare("SELECT * FROM imports ORDER BY id DESC LIMIT 20").all(),
+      await queryRows(database(), "SELECT * FROM imports ORDER BY id DESC LIMIT 20"),
     );
   }
   if (req.method !== "GET")
