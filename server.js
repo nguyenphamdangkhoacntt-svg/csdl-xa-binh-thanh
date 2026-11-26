@@ -2,6 +2,7 @@
 const http = require("node:http"),
   fs = require("node:fs"),
   path = require("node:path"),
+  os = require("node:os"),
   crypto = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { parseStats, readXlsx } = require("./xlsx-reader");
@@ -9,10 +10,23 @@ const envFile = path.join(__dirname, ".env");
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 const PORT = Number(process.env.PORT || 3000),
   HOST = process.env.HOST || "127.0.0.1";
-const ROOT = __dirname,
-  DIR = path.join(ROOT, "storage");
-fs.mkdirSync(DIR, { recursive: true });
-const db = new DatabaseSync(path.join(DIR, "csdl.sqlite"));
+const ROOT = __dirname;
+const storageDir = path.join(ROOT, "storage");
+const bundledDatabase = path.join(storageDir, "csdl.sqlite");
+let databasePath = bundledDatabase;
+if (process.env.VERCEL === "1") {
+  const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "csdl-"));
+  databasePath = path.join(runtimeDir, "csdl.sqlite");
+  if (fs.existsSync(bundledDatabase)) {
+    fs.copyFileSync(bundledDatabase, databasePath);
+    // The bundled WAL may hold committed rows that are absent from the database file.
+    const bundledWal = path.join(storageDir, "csdl.sqlite-wal");
+    if (fs.existsSync(bundledWal)) fs.copyFileSync(bundledWal, databasePath + "-wal");
+  }
+} else {
+  fs.mkdirSync(storageDir, { recursive: true });
+}
+const db = new DatabaseSync(databasePath);
 db.exec(
   `PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS items(code TEXT PRIMARY KEY,name TEXT NOT NULL,quantity REAL,updated TEXT,category TEXT,unit TEXT,unitStatus TEXT,note TEXT,level INTEGER); CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS imports(id INTEGER PRIMARY KEY AUTOINCREMENT,at TEXT NOT NULL,filename TEXT NOT NULL,matched INTEGER NOT NULL,unknown TEXT NOT NULL,report_date TEXT NOT NULL);`,
 );
