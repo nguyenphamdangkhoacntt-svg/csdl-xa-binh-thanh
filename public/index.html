@@ -171,6 +171,70 @@
         background: #fff;
         color: var(--ink);
       }
+      .collector-lookup {
+        margin: 16px 0 18px;
+        padding: clamp(12px, 2.4vw, 20px);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: #f6f8fc;
+      }
+      .collector-lookup label {
+        display: block;
+        margin-bottom: 8px;
+        font-weight: 700;
+      }
+      .collector-search {
+        position: relative;
+        max-width: 480px;
+      }
+      .collector-search .field {
+        display: block;
+        width: 100%;
+        padding-left: 38px;
+      }
+      .collector-search .field:focus-visible {
+        outline: 2px solid #1556a3;
+        outline-offset: 2px;
+      }
+      .collector-search-icon {
+        position: absolute;
+        top: 50%;
+        left: 13px;
+        width: 13px;
+        height: 13px;
+        border: 2px solid currentColor;
+        border-radius: 50%;
+        color: #62738a;
+        transform: translateY(-60%);
+        pointer-events: none;
+      }
+      .collector-search-icon::after {
+        position: absolute;
+        right: -5px;
+        bottom: -3px;
+        width: 6px;
+        height: 2px;
+        border-radius: 2px;
+        background: currentColor;
+        content: "";
+        transform: rotate(45deg);
+      }
+      #collectorStatus {
+        margin: 8px 0 0;
+      }
+      #collectorStatus:empty {
+        display: none;
+      }
+      #collectorTable {
+        min-width: 0;
+        margin-top: 12px;
+        background: var(--white);
+      }
+      #collectorTable th:last-child,
+      #collectorTable td:last-child {
+        width: 28%;
+        text-align: right;
+      }
       .table-scroll {
         overflow: auto;
       }
@@ -423,15 +487,15 @@
         <div class="hint" id="sourceInfo">Đang đọc dữ liệu...</div>
         <div class="actions">
           <button class="btn" id="copyBtn">Sao chép báo cáo</button
-          ><button class="btn" id="exportCsvBtn">Xuất CSV đã lọc</button
+          ><button class="btn" id="exportCsvBtn">Xuất Excel đã lọc</button
           ><button class="btn primary" id="adminBtn">
-            Quản trị / Import Excel
+            Quản trị dữ liệu
           </button>
         </div>
       </div>
       <div class="cards">
         <div class="card">
-          <div class="label">Mã dữ liệu trong file</div>
+          <div class="label">Chỉ tiêu có phân loại</div>
           <div class="value" id="total">—</div>
         </div>
         <div class="card">
@@ -466,14 +530,13 @@
             <option value="">Tất cả phân loại</option>
             <option>Bắt buộc</option>
             <option>Khuyến khích</option>
-            <option>Xã khai thác</option>
-            <option>Chức năng thống kê tự động của hệ thống</option>
-            <option value="__none">Chưa phân loại / nhóm</option></select
+            <option>Khai thác</option>
+</select
           ><select class="field" id="unit">
             <option value="">Tất cả đơn vị</option></select
           ><select class="field" id="level">
-            <option value="leaf">Chỉ hiển thị chỉ tiêu cuối nhánh</option>
-            <option value="all">Tất cả mã (bao gồm nhóm)</option>
+            <option value="all">Tất cả chỉ tiêu có phân loại</option>
+            <option value="leaf">Chỉ tiêu cuối nhánh</option>
             <option value="number">Có số lượng</option>
           </select>
           <select
@@ -510,6 +573,81 @@
           </div>
         </div>
       </section>
+
+      <section class="panel" style="margin-top: 20px">
+        <div class="panel-head">
+          <h2>Tiến độ thu thập dữ liệu hộ gia đình theo ấp</h2>
+          <button class="btn small" id="copyHouseholdReport">
+            Sao chép báo cáo hộ gia đình
+          </button>
+        </div>
+
+        <div style="padding: 0 18px">
+          <button class="btn primary" id="syncHouseholdsBtn">Đồng bộ phiếu khảo sát hộ gia đình</button>
+          <div id="householdSyncFeedback" class="hidden">
+            <progress id="householdSyncProgress" class="hidden" style="width: 100%" aria-label="Tiến độ đồng bộ phiếu khảo sát"></progress>
+            <p class="hint" id="householdSyncStatus" role="status"></p>
+          </div>
+          <div class="collector-lookup">
+            <label for="collectorSearch">Tra cứu số phiếu theo người thu thập</label>
+            <div class="collector-search">
+              <span class="collector-search-icon" aria-hidden="true"></span>
+              <input class="field" type="search" id="collectorSearch" placeholder="Nhập tên khảo sát" autocomplete="off" />
+            </div>
+            <p class="hint" id="collectorStatus" role="status"></p>
+            <table id="collectorTable" class="hidden">
+              <thead><tr><th scope="col">Người khảo sát</th><th scope="col">Số phiếu</th></tr></thead>
+              <tbody id="collectorRows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="cards" style="padding: 0 18px">
+          <div class="card">
+            <div class="label">Hộ đã thu thập</div>
+            <div class="value" id="hhCollected">—</div>
+          </div>
+          <div class="card">
+            <div class="label">Tổng số hộ</div>
+            <div class="value" id="hhTarget">—</div>
+          </div>
+          <div class="card">
+            <div class="label">Hộ còn lại</div>
+            <div class="value" id="hhRemaining">—</div>
+          </div>
+          <div class="card">
+            <div class="label">Tỷ lệ hoàn thành</div>
+            <div class="value" id="hhPercent">—</div>
+          </div>
+        </div>
+
+        <div
+          class="filterrow"
+          style="grid-template-columns: minmax(180px, 1fr)"
+        >
+          <select class="field" id="hhHamletFilter">
+            <option value="">Tất cả các ấp</option>
+          </select>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Ấp</th>
+                <th style="text-align: right">Tổng số hộ</th>
+                <th style="text-align: right">Đã thu thập</th>
+                <th style="text-align: right">Còn lại</th>
+                <th style="text-align: right">Tỷ lệ (%)</th>
+                <th>Tiến độ</th>
+              </tr>
+            </thead>
+            <tbody id="hhTable"></tbody>
+          </table>
+        </div>
+        <div class="foot" id="hhNote">
+          Chưa có dữ liệu thu thập hộ gia đình.
+        </div>
+      </section>
       <div class="sidebar">
         <section class="panel help">
           <h3>Phân bố theo đơn vị</h3>
@@ -521,8 +659,7 @@
       <div class="modal">
         <h2>Quản trị dữ liệu tập trung</h2>
         <p class="hint">
-          Đăng nhập để nhập Excel lên máy chủ; số liệu sau import hiển thị cho
-          tất cả người xem cùng địa chỉ.
+          Đăng nhập để cập nhật dữ liệu hiển thị cho tất cả người xem.
         </p>
         <div id="loginBox">
           <label>Mật khẩu quản trị</label
@@ -539,7 +676,10 @@
           </div>
         </div>
         <div id="adminBox" class="hidden">
-          <label>1. Import Excel thống kê theo mẫu 1105.xlsx</label
+          <div class="buttons hidden" id="statsSyncActions">
+            <button class="btn primary" id="syncStatsBtn">Đồng bộ chỉ tiêu thống kê từ API</button>
+          </div>
+          <label>1. Import Excel thống kê theo mẫu</label
           ><input class="field" type="file" id="excelFile" accept=".xlsx" />
           <div class="legend">
             Cột A: mã STT, B: dữ liệu, C: số lượng xã, D: ngày cập nhật xã. Cột
@@ -555,6 +695,29 @@
           <div class="legend">
             Mã chỉ tiêu | Đơn vị chủ trì | Ghi chú. Hỗ trợ mã nhóm như 12.4 hoặc
             mã chi tiết. Chỉ import bảng đã được kiểm tra.
+          </div>
+
+          <label>3. Thu thập hộ gia đình</label>
+          <label for="householdFile">Hoặc nhập Excel</label>
+          <input class="field" type="file" id="householdFile" accept=".xlsx" />
+
+          <div class="legend">
+            Mẫu Excel A–J. Hệ thống sử dụng ID (cột B), tên ấp (cột G) và ngày
+            cập nhật (cột J). Mỗi lần import thay thế toàn bộ danh sách hộ đã
+            thu thập.
+          </div>
+
+          <label>4. Tổng số hộ phải thu thập theo từng ấp</label>
+          <textarea
+            class="field"
+            id="hhTargets"
+            placeholder="Mỗi dòng: Tên ấp | Tổng số hộ&#10;Ví dụ: Ấp A | 250"
+          ></textarea>
+
+          <div class="buttons">
+            <button class="btn" id="saveHhTargets">
+              Lưu tổng số hộ các ấp
+            </button>
           </div>
           <div class="buttons">
             <button class="btn" id="mappingTemplate">Tải mẫu CSV</button
@@ -579,6 +742,7 @@
       </div>
     </div>
     <div id="toast"></div>
+    <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
