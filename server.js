@@ -441,11 +441,15 @@ async function loginToHouseholdPortal(username, password) {
   }
 
   let browser;
+  let stage = "launch-browser";
+  let surveyStatus;
   try {
     browser = await chromium.launch({ timeout: 20_000 });
+    stage = "open-login-page";
     const page = await browser.newPage({ locale: "vi-VN" });
     page.setDefaultTimeout(15_000);
     await page.goto(loginUrl.href, { waitUntil: "domcontentloaded" });
+    stage = "fill-login-form";
     const passwordInput = page.locator(
       process.env.HOUSEHOLD_PORTAL_PASSWORD_SELECTOR || 'input[type="password"]:visible',
     );
@@ -459,19 +463,24 @@ async function loginToHouseholdPortal(username, password) {
     );
     await usernameInput.fill(username);
     await passwordInput.fill(password);
+    stage = "submit-login-form";
     await page.locator(
       process.env.HOUSEHOLD_PORTAL_SUBMIT_SELECTOR || '[ng-click="login.dangNhapNguoiDung()"]:visible',
     ).click();
     await passwordInput.waitFor({ state: "hidden" });
 
+    stage = "wait-for-survey-response";
     const [response] = await Promise.all([
       page.waitForResponse((response) => {
         const url = new URL(response.url());
-        return response.ok() && url.origin + url.pathname === householdEndpoint &&
-          response.request().method() === "GET";
+        if (url.origin + url.pathname !== householdEndpoint ||
+            response.request().method() !== "GET") return false;
+        surveyStatus = response.status();
+        return response.ok();
       }),
       page.goto(householdSurveyPage, { waitUntil: "domcontentloaded" }),
     ]);
+    stage = "read-session-headers";
     const headers = await response.request().allHeaders();
     if (!headers.cookie || !headers.requestverificationtoken) throw Error("Missing session headers");
     return {
@@ -480,7 +489,12 @@ async function loginToHouseholdPortal(username, password) {
       TabId: headers.tabid || "766",
       ModuleId: headers.moduleid || "4941",
     };
-  } catch {
+  } catch (error) {
+    console.error("Household portal login failed", {
+      stage,
+      errorType: error?.name === "TimeoutError" ? "timeout" : "error",
+      surveyStatus,
+    });
     throw Error("Không đăng nhập được hoặc chưa nhận được phiên khảo sát. Kiểm tra tài khoản, trang đăng nhập và cấu hình Playwright.");
   } finally {
     await browser?.close().catch(() => {});
