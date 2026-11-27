@@ -7,12 +7,13 @@
     "start": "node server.js"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^22.17.0 || ^24.0.0 || >=26.0.0"
   },
   "optionalDependencies": {
     "playwright": "^1.59.0"
   },
   "dependencies": {
+    "@sparticuz/chromium": "158.0.0",
     "pg": "^8.23.1"
   }
 }

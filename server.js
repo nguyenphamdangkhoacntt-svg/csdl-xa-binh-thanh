@@ -427,10 +427,12 @@ async function loginToHouseholdPortal(username, password) {
     const localRuntime = process.env.LOCALAPPDATA
       ? path.join(process.env.LOCALAPPDATA, "CSDL-Binh-Thanh", "runtime")
       : null;
-    const modulePath = require.resolve("playwright", localRuntime
-      ? { paths: [localRuntime, __dirname] }
-      : undefined);
-    ({ chromium } = require(modulePath));
+    if (localRuntime && process.env.VERCEL !== "1") {
+      const modulePath = require.resolve("playwright", { paths: [localRuntime, __dirname] });
+      ({ chromium } = require(modulePath));
+    } else {
+      ({ chromium } = require("playwright"));
+    }
   } catch {
     throw Error("Thiếu Playwright. Chạy npm install và npx playwright install chromium.");
   }
@@ -441,10 +443,17 @@ async function loginToHouseholdPortal(username, password) {
   }
 
   let browser;
-  let stage = "launch-browser";
+  let stage = "prepare-browser";
   let surveyStatus;
   try {
-    browser = await chromium.launch({ timeout: 20_000 });
+    const launchOptions = { timeout: 20_000 };
+    if (process.env.VERCEL === "1") {
+      const { default: serverlessChromium } = await import("@sparticuz/chromium");
+      launchOptions.executablePath = await serverlessChromium.executablePath();
+      launchOptions.args = serverlessChromium.args;
+    }
+    stage = "launch-browser";
+    browser = await chromium.launch(launchOptions);
     stage = "open-login-page";
     const page = await browser.newPage({ locale: "vi-VN" });
     page.setDefaultTimeout(15_000);
