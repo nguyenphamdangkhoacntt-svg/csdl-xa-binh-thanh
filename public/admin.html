@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Quản trị dữ liệu | CSDL xã Bình Thành</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main>
+      <section class="panel admin-panel">
+        <h1>Quản trị dữ liệu</h1>
+        <p><a href="/">Về trang tổng quan</a></p>
+        <p class="hint">
+          Đăng nhập để cập nhật dữ liệu hiển thị cho tất cả người xem.
+        </p>
+        <div id="loginBox" class="hidden">
+          <label for="password">Mật khẩu quản trị</label
+          ><input
+            class="field"
+            id="password"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Nhập mật khẩu"
+          />
+          <div class="buttons">
+            <button class="btn primary" id="loginBtn">Đăng nhập</button>
+          </div>
+        </div>
+        <div id="adminBox" class="hidden">
+          <div class="buttons">
+            <button class="btn" id="collectorAccountsBtn">Xem mã tài khoản khảo sát</button>
+          </div>
+          <p class="hint" id="collectorAccountsStatus" role="status"></p>
+          <section id="collectorAccountsList" class="hidden" aria-label="Tài khoản khảo sát">
+            <div class="actions">
+              <div>
+                <label for="collectorAccountSearch">Tên hoặc mã tài khoản</label>
+                <input class="field" id="collectorAccountSearch" type="search" autocomplete="off" />
+              </div>
+              <div>
+                <label for="collectorPasswordFilter">Loại mật khẩu</label>
+                <select class="field" id="collectorPasswordFilter">
+                  <option value="">Tất cả</option>
+                  <option value="default">Mặc định</option>
+                  <option value="custom">Đã đặt riêng</option>
+                </select>
+              </div>
+            </div>
+            <div class="admin-account-table">
+              <table>
+                <thead><tr><th>Người khảo sát</th><th>Mã tài khoản</th><th>Mật khẩu</th><th>Thao tác</th></tr></thead>
+                <tbody id="collectorAccountRows"></tbody>
+              </table>
+            </div>
+          </section>
+          <div class="buttons hidden" id="statsSyncActions">
+            <button class="btn primary" id="syncStatsBtn">Đồng bộ chỉ tiêu thống kê từ API</button>
+          </div>
+          <label>1. Import Excel thống kê theo mẫu</label
+          ><input class="field" type="file" id="excelFile" accept=".xlsx" />
+          <div class="legend">
+            Cột A: mã STT, B: dữ liệu, C: số lượng xã, D: ngày cập nhật xã. Cột
+            E–F bỏ qua. Dữ liệu phân loại và đơn vị không bị ghi đè.
+          </div>
+          <label>2. Import bảng phân công chính thức (CSV hoặc XLSX)</label
+          ><input
+            class="field"
+            type="file"
+            id="ownerFile"
+            accept=".xlsx,.csv"
+          />
+          <div class="legend">
+            Mã chỉ tiêu | Đơn vị chủ trì | Ghi chú. Hỗ trợ mã nhóm như 12.4 hoặc
+            mã chi tiết. Chỉ import bảng đã được kiểm tra.
+          </div>
+
+          <label>3. Thu thập hộ gia đình</label>
+          <label for="householdFile">Hoặc nhập Excel</label>
+          <input class="field" type="file" id="householdFile" accept=".xlsx" />
+
+          <div class="legend">
+            Mẫu Excel A–J. Hệ thống sử dụng ID (cột B), tên ấp (cột G) và ngày
+            cập nhật (cột J). Mỗi lần import thay thế toàn bộ danh sách hộ đã
+            thu thập.
+          </div>
+
+          <label>4. Tổng số hộ phải thu thập theo từng ấp</label>
+          <textarea
+            class="field"
+            id="hhTargets"
+            placeholder="Mỗi dòng: Tên ấp | Tổng số hộ&#10;Ví dụ: Ấp A | 250"
+          ></textarea>
+
+          <div class="buttons">
+            <button class="btn" id="saveHhTargets">
+              Lưu tổng số hộ các ấp
+            </button>
+          </div>
+          <div class="buttons">
+            <button class="btn" id="mappingTemplate">Tải mẫu CSV</button
+            ><button class="btn" id="historyBtn">Lịch sử import</button
+            ><button class="btn" id="logoutBtn">Đăng xuất</button>
+          </div>
+          <p class="legend" id="importMessage" role="status"></p>
+        </div>
+      </section>
+    </main>
+    <dialog id="resetPasswordDialog">
+      <form id="resetPasswordForm">
+        <h2>Đặt lại mật khẩu</h2>
+        <p id="resetPasswordName"></p>
+        <label for="resetPassword">Mật khẩu mới</label>
+        <input class="field" id="resetPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" />
+        <p class="hint">Để trống để dùng mật khẩu mặc định. Các phiên đăng nhập của tài khoản sẽ bị thu hồi.</p>
+        <p class="hint" id="resetPasswordStatus" role="status"></p>
+        <div class="buttons">
+          <button class="btn primary" type="submit">Đặt lại mật khẩu</button>
+          <button class="btn" id="cancelPasswordReset" type="button">Hủy</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast"></div>
+    <script src="/shared.js"></script>
+    <script src="/admin.js"></script>
+  </body>
+</html>

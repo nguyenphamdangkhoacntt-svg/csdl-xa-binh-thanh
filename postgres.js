@@ -74,6 +74,21 @@ async function createSchema(client) {
       hamlet_key TEXT PRIMARY KEY, hamlet_name TEXT NOT NULL, target INTEGER NOT NULL CHECK (target >= 0)
     );
     CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
+    ALTER TABLE household_records
+      ADD COLUMN IF NOT EXISTS collector_key TEXT,
+      ADD COLUMN IF NOT EXISTS survey_id TEXT,
+      ADD COLUMN IF NOT EXISTS household_name TEXT,
+      ADD COLUMN IF NOT EXISTS household_address TEXT;
+    CREATE INDEX IF NOT EXISTS household_records_collector_idx ON household_records (collector_key);
+    CREATE TABLE IF NOT EXISTS collector_accounts (
+      collector_key TEXT PRIMARY KEY, name TEXT NOT NULL, login_code TEXT UNIQUE NOT NULL
+    );
+    ALTER TABLE collector_accounts ADD COLUMN IF NOT EXISTS password_hash TEXT;
+    CREATE TABLE IF NOT EXISTS collector_sessions (
+      token_hash TEXT PRIMARY KEY,
+      collector_key TEXT NOT NULL REFERENCES collector_accounts (collector_key),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
   `);
 }
 

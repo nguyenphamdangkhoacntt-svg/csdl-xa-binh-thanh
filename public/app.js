@@ -1,5 +1,4 @@
 "use strict";
-const $ = (id) => document.getElementById(id);
 let DATA = { meta: {}, items: [] },
   items = [],
   filtered = [],
@@ -33,23 +32,6 @@ const cclass = (c) =>
       : (c === "Xã khai thác" || c === "Khai thác")
         ? "x"
         : "t";
-let toastTimer;
-function notify(s) {
-  $("toast").textContent = s;
-  $("toast").style.display = "block";
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("toast").style.display = "none"), 4200);
-}
-async function api(url, opts) {
-  let res = await fetch(url, {
-    cache: "no-store",
-    credentials: "same-origin",
-    ...opts,
-  });
-  let d = await res.json();
-  if (!res.ok) throw Error(d.error || "Lỗi " + res.status);
-  return d;
-}
 async function load(silent = false) {
   let d = await api("/api/data");
   let changed =
@@ -199,51 +181,6 @@ function detail(code) {
     `<p><b>Phân loại:</b> ${esc(i.category || "Chưa phân loại")}</p><p><b>Đơn vị phụ trách:</b> ${esc(i.unit || "Chưa xác định")}</p><p><b>Số lượng xã Bình Thành:</b> ${num(i.quantity)}</p><p><b>Ngày cập nhật:</b> ${esc(i.updated || "Không có")}</p>${i.note ? "<p><b>Ghi chú:</b> " + esc(i.note) + "</p>" : ""}`;
   $("detailModal").classList.add("show");
 }
-async function showAdmin() {
-  let s = await api("/api/session");
-  $("loginBox").classList.toggle("hidden", s.admin);
-  $("adminBox").classList.toggle("hidden", !s.admin);
-  $("statsSyncActions").classList.toggle("hidden", !s.statsApiConfigured);
-  $("adminModal").classList.add("show");
-}
-async function login() {
-  try {
-    await api("/api/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: $("password").value }),
-    });
-    $("password").value = "";
-    await showAdmin();
-    notify("Đã đăng nhập quản trị");
-  } catch (e) {
-    alert(e.message);
-  }
-}
-async function upload(file, url) {
-  if (!file) return;
-  if (file.size > 6 * 1024 * 1024) throw Error("Giới hạn file 6 MB");
-  let result = await api(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "X-Filename": encodeURIComponent(file.name),
-    },
-    body: await file.arrayBuffer(),
-  });
-  await load();
-  return result;
-}
-function download(name, content, type = "text/csv;charset=utf-8") {
-  let b = new Blob([content], { type }),
-    a = document.createElement("a"),
-    u = URL.createObjectURL(b);
-  a.href = u;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(u), 1000);
-}
-
 function report() {
   // Lấy phân loại trực tiếp từ Excel hệ thống đã import.
   const danhMuc = items.filter(isIndicator);
@@ -351,80 +288,76 @@ $("next").onclick = () => {
   page++;
   renderTable();
 };
-$("adminBtn").onclick = () => showAdmin().catch((e) => alert(e.message));
-$("closeModal").onclick = $("closeAdmin").onclick = () =>
-  $("adminModal").classList.remove("show");
 $("closeDetail").onclick = () => $("detailModal").classList.remove("show");
-$("loginBtn").onclick = login;
-$("password").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") login();
-});
-$("logoutBtn").onclick = async () => {
-  await api("/api/logout", { method: "POST" });
-  await showAdmin();
-};
-$("syncStatsBtn").onclick = async (event) => {
-  const button = event.currentTarget;
-  button.disabled = true;
-  $("importMessage").textContent = "Đang lấy dữ liệu thống kê từ API…";
+
+let collectorViewRequest = 0;
+async function loadCollectorHouseholds() {
+  const request = ++collectorViewRequest;
+  const status = $("collectorAccountStatus");
+  const rows = $("collectorHouseholdRows");
+  rows.replaceChildren();
+  $("collectorHouseholdTable").classList.add("hidden");
+  status.textContent = "Đang tải phiếu khảo sát…";
   try {
-    const result = await api("/api/import/stats/sync", { method: "POST" });
-    const message = `Đã cập nhật ${result.matched} mã, thêm ${result.added} mã mới. Ngày báo cáo: ${result.reportDate}.`;
-    $("importMessage").textContent = message;
-    notify(message);
-    await load().catch(() => notify("Đã đồng bộ. Hãy tải lại trang để xem số liệu mới."));
+    const { name, households, available } = await api("/api/collector/households");
+    if (request !== collectorViewRequest) return;
+    const fragment = document.createDocumentFragment();
+    for (const household of households) {
+      const row = document.createElement("tr");
+      for (const field of ["id", "name", "address", "hamlet", "updated"]) {
+        row.insertCell().textContent = household[field] || "—";
+      }
+      fragment.append(row);
+    }
+    rows.append(fragment);
+    $("collectorLogin").classList.add("hidden");
+    $("collectorAccount").classList.remove("hidden");
+    $("collectorHouseholdTable").classList.toggle("hidden", households.length === 0);
+    status.textContent = name + " · " + (available
+      ? num(households.length) + " phiếu khảo sát"
+      : "Cần đồng bộ phiếu từ cổng khảo sát để xem danh sách hộ.");
   } catch (error) {
-    $("importMessage").textContent = "Đồng bộ API thất bại: " + error.message;
+    if (request !== collectorViewRequest) return;
+    $("collectorAccount").classList.add("hidden");
+    $("collectorLogin").classList.remove("hidden");
+    status.textContent = error.status === 401 ? "" : error.message;
+  }
+}
+
+$("collectorBtn").onclick = () => {
+  $("collectorPanel").classList.remove("hidden");
+  void loadCollectorHouseholds();
+};
+$("collectorLogin").onsubmit = async (event) => {
+  event.preventDefault();
+  const button = event.submitter || $("collectorLogin").querySelector("button");
+  button.disabled = true;
+  try {
+    await api("/api/collector/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: $("collectorCode").value, password: $("collectorPassword").value }),
+    });
+    $("collectorLogin").reset();
+    await loadCollectorHouseholds();
+  } catch (error) {
+    $("collectorAccountStatus").textContent = error.message;
   } finally {
     button.disabled = false;
   }
 };
-$("excelFile").onchange = async (e) => {
+$("collectorLogout").onclick = async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
   try {
-    let d = await upload(e.target.files[0], "/api/import/stats");
-    if (!d) return;
-    let msg =
-      `Đã cập nhật ${d.matched} mã, thêm ${d.added ?? 0} mã mới cần đối chiếu. Ngày báo cáo: ${d.reportDate}.` +
-      (d.unknown.length
-        ? ` Mã mới chờ đối chiếu: ${d.unknown.join(", ")}`
-        : "");
-    $("importMessage").textContent = msg;
-    notify(msg);
-  } catch (ex) {
-    alert("Import Excel thất bại: " + ex.message);
-  }
-  e.target.value = "";
-};
-$("ownerFile").onchange = async (e) => {
-  try {
-    let d = await upload(e.target.files[0], "/api/import/owners");
-    if (!d) return;
-    let msg = `Đã áp dụng ${d.mappings} dòng phân công lên ${d.affected} mã dữ liệu.`;
-    $("importMessage").textContent = msg;
-    notify(msg);
-  } catch (ex) {
-    alert("Import phân công thất bại: " + ex.message);
-  }
-  e.target.value = "";
-};
-$("mappingTemplate").onclick = () =>
-  download(
-    "mau_phan_cong_csdl.csv",
-    "\ufeffMã chỉ tiêu,Đơn vị chủ trì,Ghi chú\n1,Văn phòng HĐND và UBND,Ví dụ - thay bằng phân công chính thức\n12.4,Phòng Văn hóa - Xã hội,Ví dụ mã nhóm",
-  );
-$("historyBtn").onclick = async () => {
-  try {
-    let h = await api("/api/history");
-    alert(
-      "Lịch sử import gần nhất:\n" +
-        (h.map((x) => `${x.at} | ${x.filename} | ${x.matched} mã`).join("\n") ||
-          "Chưa có lượt import"),
-    );
-  } catch (e) {
-    alert(e.message);
+    await api("/api/collector/logout", { method: "POST" });
+    await loadCollectorHouseholds();
+  } catch (error) {
+    $("collectorAccountStatus").textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 };
-
 $("copyBtn").onclick = async () => {
   try {
     if (typeof report !== "function") {
@@ -887,6 +820,7 @@ async function refreshHouseholdSyncStatus() {
       await loadHouseholds();
       lastHouseholdSyncSeen = status.completedAt;
       void loadCollectors();
+      if (!$("collectorAccount").classList.contains("hidden")) void loadCollectorHouseholds();
     }
   } catch {
     // The next status check can recover from a temporary connection failure.
@@ -913,14 +847,6 @@ $("syncHouseholdsBtn").onclick = async (event) => {
 
 let collectorSummary = null;
 let collectorRequest = 0;
-
-const collectorSearchKey = (value) => value
-  .normalize("NFD")
-  .replace(/\p{M}/gu, "")
-  .toLocaleLowerCase("vi")
-  .replace(/đ/g, "d")
-  .trim()
-  .replace(/\s+/g, " ");
 
 function renderCollectors() {
   const query = collectorSearchKey($("collectorSearch").value);
@@ -962,61 +888,6 @@ async function loadCollectors() {
 }
 
 $("collectorSearch").oninput = renderCollectors;
-
-$("householdFile").onchange = async (e) => {
-  try {
-    const d = await upload(e.target.files[0], "/api/import/households");
-
-    if (!d) return;
-
-    await loadHouseholds();
-    void loadCollectors();
-
-    const message =
-      `Đã import ${d.imported} hộ; ` +
-      `bỏ qua ${d.skipped} dòng thiếu thông tin; ` +
-      `${d.duplicates} ID trùng.`;
-
-    $("importMessage").textContent = message;
-    notify(message);
-  } catch (error) {
-    alert("Import hộ gia đình thất bại: " + error.message);
-  }
-
-  e.target.value = "";
-};
-
-$("saveHhTargets").onclick = async () => {
-  try {
-    const targets = $("hhTargets")
-      .value.split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const pos = line.lastIndexOf("|");
-
-        if (pos < 1) {
-          throw Error("Sai định dạng: " + line);
-        }
-
-        return {
-          name: line.slice(0, pos).trim(),
-          target: line.slice(pos + 1).trim(),
-        };
-      });
-
-    const result = await api("/api/households/targets", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targets }),
-    });
-
-    await loadHouseholds();
-    notify(`Đã lưu tổng số hộ của ${result.saved} ấp.`);
-  } catch (error) {
-    alert("Không lưu được tổng số hộ: " + error.message);
-  }
-};
 
 $("copyHouseholdReport").onclick = async () => {
   if (!HOUSEHOLDS) {

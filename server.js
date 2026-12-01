@@ -22,6 +22,21 @@ function ensureDatabase() {
   return databaseReady;
 }
 
+const DEFAULT_COLLECTOR_PASSWORD = "BinhThanh@2026";
+const deriveCollectorPassword = require("node:util").promisify(crypto.scrypt);
+const collectorCodePattern = /^[0-9a-f]{32}$/;
+const normalizeCollectorCode = (code) => typeof code === "string" ? code.trim().toLowerCase() : "";
+async function matchesCollectorPassword(password, stored) {
+  if (!stored) {
+    const supplied = Buffer.from(password);
+    const expected = Buffer.from(DEFAULT_COLLECTOR_PASSWORD);
+    return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+  }
+  const [salt, digest] = stored.split(":");
+  const expected = Buffer.from(digest, "hex");
+  const supplied = await deriveCollectorPassword(password, salt, expected.length);
+  return crypto.timingSafeEqual(supplied, expected);
+}
 const ADMIN_PASS = process.env.ADMIN_PASSWORD || "BinhThanh@2026";
 const json = (res, status, data) => {
   let b = Buffer.from(JSON.stringify(data));
@@ -49,13 +64,20 @@ const readBody = (req, max = 6 * 1024 * 1024) =>
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
-const getToken = (req) =>
+const getToken = (req, cookieName = "csdl_session") =>
   (req.headers.cookie || "")
     .split(";")
     .map((s) => s.trim())
-    .find((x) => x.startsWith("csdl_session="))
+    .find((x) => x.startsWith(cookieName + "="))
     ?.split("=")[1];
 const sessionHash = (token) => crypto.createHash("sha256").update(token).digest("hex");
+const collectorCookie = "csdl_collector_session";
+function setCollectorCookie(req, res, token) {
+  const secure = process.env.VERCEL === "1" || req.socket.encrypted;
+  res.setHeader("Set-Cookie", collectorCookie + "=" + token +
+    "; HttpOnly; SameSite=Strict; Path=/api/collector; Max-Age=" + (token ? 28800 : 0) +
+    (secure ? "; Secure" : ""));
+}
 async function authorized(req) {
   const token = getToken(req);
   if (!token) return false;
@@ -271,6 +293,21 @@ const householdName = (value) =>
     .trim()
     .replace(/\s+/g, " ");
 
+const collectorKey = (name) => householdName(name).normalize("NFC").toLocaleLowerCase("vi");
+
+async function seedCollectorAccounts(client, names) {
+  const existing = new Set((await queryRows(client, "SELECT collector_key FROM collector_accounts"))
+    .map(({ collector_key }) => collector_key));
+  const accounts = [];
+  for (const name of names) {
+    const key = collectorKey(name);
+    if (existing.has(key)) continue;
+    existing.add(key);
+    accounts.push({ collector_key: key, name, login_code: crypto.randomBytes(16).toString("hex") });
+  }
+  await insertRows(client, "collector_accounts", ["collector_key", "name", "login_code"], accounts);
+}
+
 function importHouseholds(buffer) {
   const rows = readXlsx(buffer);
   const headerIndex = rows.findIndex(
@@ -313,16 +350,20 @@ async function replaceHouseholds(rows, source = "excel") {
       continue;
     }
 
+    const collector = householdName(row.collector).normalize("NFC");
+    const key = collectorKey(collector);
     records.set(hash, {
-      hash,
-      key: householdKey(hamlet),
-      name: hamlet,
+      id_hash: hash,
+      hamlet_key: householdKey(hamlet),
+      hamlet_name: hamlet,
       updated: String(row.updated ?? "").trim(),
+      collector_key: key || null,
+      survey_id: key ? id : null,
+      household_name: key ? householdName(row.householdName) : null,
+      household_address: key ? householdName(row.address) : null,
     });
 
-    const collector = householdName(row.collector).normalize("NFC");
     if (collector) {
-      const key = collector.toLocaleLowerCase("vi");
       const count = collectorCounts.get(key) || { name: collector, quantity: 0 };
       count.quantity++;
       collectorCounts.set(key, count);
@@ -336,12 +377,17 @@ async function replaceHouseholds(rows, source = "excel") {
   await ensureDatabase();
   await transaction(async (client) => {
     await client.query("DELETE FROM household_records");
-    await insertRows(client, "household_records", ["id_hash", "hamlet_key", "hamlet_name", "updated"],
-      [...records.values()].map(({ hash, key, name, updated }) => ({ id_hash: hash, hamlet_key: key, hamlet_name: name, updated })),
-    );
+    await insertRows(client, "household_records", [
+      "id_hash", "hamlet_key", "hamlet_name", "updated", "collector_key",
+      "survey_id", "household_name", "household_address",
+    ], [...records.values()]);
     await client.query("DELETE FROM household_collector_counts");
     await insertRows(client, "household_collector_counts", ["name", "quantity"], [...collectorCounts.values()]);
+    if (collectorCounts.size) {
+      await seedCollectorAccounts(client, [...collectorCounts.values()].map(({ name }) => name));
+    }
     await setMeta(client, "householdSource", source);
+    await setMeta(client, "householdCollectorDetails", source === "api" ? "1" : "0");
     await setMeta(client, "householdImportedAt", new Date().toISOString());
   });
 
@@ -560,6 +606,8 @@ async function fetchAndReplaceHouseholds() {
         hamlet,
         updated: householdApiDate(row.NgayCapNhat),
         collector: typeof row.HoTenNguoiKhaoSat === "string" ? row.HoTenNguoiKhaoSat : "",
+        householdName: typeof row.HGD_TenHo === "string" ? row.HGD_TenHo : "",
+        address: typeof row.HGD_DiaChi === "string" ? row.HGD_DiaChi : "",
       });
       if (id === householdCutoffId) {
         householdSyncStatus = { phase: "saving", count: records.length, total: records.length };
@@ -700,6 +748,99 @@ async function serve(req, res) {
     );
     return json(res, 200, { ok: true });
   }
+  if ((p === "/api/admin/collector-accounts" && req.method === "GET") ||
+      (p === "/api/admin/collector-accounts/reset-password" && req.method === "POST")) {
+    if (!(await guard(req, res))) return;
+    if (ADMIN_PASS === DEFAULT_COLLECTOR_PASSWORD) {
+      return json(res, 403, { error: "Hãy đặt ADMIN_PASSWORD riêng và khởi động lại ứng dụng để quản lý tài khoản." });
+    }
+    if (req.method === "POST") {
+      const input = JSON.parse((await readBody(req, 5000)).toString());
+      const code = normalizeCollectorCode(input?.code);
+      const password = input?.password;
+      if (!collectorCodePattern.test(code) || typeof password !== "string" ||
+          (password && (password.trim().length < 12 || password.length > 128))) {
+        return json(res, 400, { error: "Mật khẩu mới phải có từ 12 đến 128 ký tự. Để trống để dùng mật khẩu mặc định." });
+      }
+      let hash = null;
+      if (password && password !== DEFAULT_COLLECTOR_PASSWORD) {
+        const salt = crypto.randomBytes(16).toString("hex");
+        hash = salt + ":" + (await deriveCollectorPassword(password, salt, 64)).toString("hex");
+      }
+      const updated = await transaction(async (client) => {
+        const [account] = await queryRows(client, `
+          UPDATE collector_accounts SET password_hash = $2 WHERE login_code = $1 RETURNING collector_key
+        `, [code, hash]);
+        if (!account) return false;
+        await client.query("DELETE FROM collector_sessions WHERE collector_key = $1", [account.collector_key]);
+        return true;
+      });
+      if (!updated) return json(res, 404, { error: "Không tìm thấy tài khoản khảo sát." });
+      return json(res, 200, { usesDefaultPassword: hash === null });
+    }
+    const accounts = await transaction(async (client) => {
+      const counts = await queryRows(client, "SELECT name FROM household_collector_counts");
+      await seedCollectorAccounts(client, counts.map(({ name }) => name));
+      return queryRows(client, `
+        SELECT name, login_code AS code, password_hash IS NULL AS "usesDefaultPassword"
+        FROM collector_accounts ORDER BY name
+      `);
+    });
+    return json(res, 200, { accounts });
+  }
+  if (p === "/api/collector/login" && req.method === "POST") {
+    const input = JSON.parse((await readBody(req, 5000)).toString());
+    const code = normalizeCollectorCode(input?.code);
+    const password = input?.password;
+    const invalid = { error: "Mã tài khoản hoặc mật khẩu không đúng." };
+    if (!collectorCodePattern.test(code) || typeof password !== "string" ||
+        !password || password.length > 128) return json(res, 401, invalid);
+
+    await ensureDatabase();
+    const token = crypto.randomBytes(32).toString("hex");
+    const previous = getToken(req, collectorCookie);
+    const result = await transaction(async (client) => {
+      const [account] = await queryRows(client, "SELECT collector_key, password_hash FROM collector_accounts WHERE login_code = $1", [code]);
+      if (!account || !(await matchesCollectorPassword(password, account.password_hash))) return false;
+      await client.query("DELETE FROM collector_sessions WHERE expires_at <= now() OR token_hash = $1", [previous ? sessionHash(previous) : null]);
+      await client.query("INSERT INTO collector_sessions (token_hash, collector_key, expires_at) VALUES ($1, $2, now() + interval '8 hours')", [sessionHash(token), account.collector_key]);
+      return true;
+    });
+    if (!result) return json(res, 401, invalid);
+    setCollectorCookie(req, res, token);
+    return json(res, 200, { ok: true });
+  }
+  if (p === "/api/collector/logout" && req.method === "POST") {
+    const token = getToken(req, collectorCookie);
+    if (token) {
+      await ensureDatabase();
+      await database().query("DELETE FROM collector_sessions WHERE token_hash = $1", [sessionHash(token)]);
+    }
+    setCollectorCookie(req, res, "");
+    return json(res, 200, { ok: true });
+  }
+  if (p === "/api/collector/households" && req.method === "GET") {
+    const token = getToken(req, collectorCookie);
+    if (!token) return json(res, 401, { error: "Cần đăng nhập tài khoản khảo sát." });
+    await ensureDatabase();
+    const result = await transaction(async (client) => {
+      const [account] = await queryRows(client, `
+        SELECT a.collector_key, a.name FROM collector_sessions s
+        JOIN collector_accounts a USING (collector_key)
+        WHERE s.token_hash = $1 AND s.expires_at > now()
+      `, [sessionHash(token)]);
+      if (!account) return null;
+      const households = await queryRows(client, `
+        SELECT survey_id AS id, household_name AS name, household_address AS address,
+          hamlet_name AS hamlet, updated
+        FROM household_records WHERE collector_key = $1
+        ORDER BY updated DESC NULLS LAST, survey_id
+      `, [account.collector_key]);
+      return { name: account.name, households, available: (await meta(client)).householdCollectorDetails === "1" };
+    }, true);
+    if (!result) return json(res, 401, { error: "Phiên khảo sát đã hết hạn. Vui lòng đăng nhập lại." });
+    return json(res, 200, result);
+  }
   if (p === "/api/import/stats/sync" && req.method === "POST") {
     if (!(await guard(req, res))) return;
     return json(res, 200, await importStats(await fetchStats(), "API thống kê"));
@@ -826,8 +967,13 @@ async function serve(req, res) {
   if (req.method !== "GET")
     return json(res, 404, { error: "Không tìm thấy chức năng" });
   if (p === "/") p = "/index.html";
+  if (p === "/admin" || p === "/admin/") p = "/admin.html";
   const publicFiles = {
     "/index.html": "text/html; charset=utf-8",
+    "/admin.html": "text/html; charset=utf-8",
+    "/styles.css": "text/css; charset=utf-8",
+    "/shared.js": "application/javascript; charset=utf-8",
+    "/admin.js": "application/javascript; charset=utf-8",
     "/app.js": "application/javascript; charset=utf-8",
   };
   if (!Object.hasOwn(publicFiles, p))
