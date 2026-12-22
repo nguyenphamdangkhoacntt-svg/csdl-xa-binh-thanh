@@ -69,7 +69,7 @@ function texts(xml) {
   while ((m = r.exec(xml))) a.push(decode(m[1] || ""));
   return a.join("");
 }
-function readXlsx(buffer) {
+function readXlsx(buffer, columns = 7) {
   let files = unzip(buffer);
   let sheet = files.get("xl/worksheets/sheet1.xml");
   if (!sheet) throw Error("Không tìm thấy sheet 1 của file Excel");
@@ -92,7 +92,7 @@ function readXlsx(buffer) {
       let col = 0;
       for (let c of addr) col = col * 26 + c.charCodeAt(0) - 64;
       col--;
-      if (col > 6) continue;
+      if (col >= columns) continue;
       let raw = (cm[2] || "").match(/<v>([\s\S]*?)<\/v>/),
         v = raw ? decode(raw[1]) : "";
       if (typ === "s") v = shared[Number(v)] ?? "";
@@ -196,7 +196,8 @@ function parseStats(buffer) {
   return {
     items: [...items.values()],
     reportDate: date || "Chưa xác định",
+    hasCategories: classification >= 0,
     total: items.size,
   };
 }
-module.exports = { readXlsx, parseStats };
+module.exports = { readXlsx, parseStats, excelDate };
