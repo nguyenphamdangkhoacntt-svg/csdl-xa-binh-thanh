@@ -492,7 +492,7 @@ async function householdSessionHeaders() {
   const password = process.env.HOUSEHOLD_PORTAL_PASSWORD;
   if (username || password) {
     if (!username || !password) throw Error("Cần cấu hình đầy đủ tài khoản và mật khẩu cổng khảo sát.");
-    householdLoginHeaders ??= await loginToHouseholdPortal(username, password);
+    householdLoginHeaders ??= await openHouseholdSession(username, password);
     return householdLoginHeaders;
   }
 
@@ -500,6 +500,107 @@ async function householdSessionHeaders() {
   const token = process.env.HOUSEHOLD_API_VERIFICATION_TOKEN?.trim();
   if (!session || !token) throw Error("Chưa cấu hình tài khoản cổng khảo sát trên máy chủ.");
   return { Cookie: session, RequestVerificationToken: token, TabId: "766", ModuleId: "4941" };
+}
+
+// Đăng nhập bằng các lượt gọi HTTP giống trang đăng nhập của cổng, không cần trình duyệt.
+async function loginToHouseholdPortalByHttp(username, password) {
+  const cookies = new Map();
+  let stage = "mở trang đăng nhập";
+  const request = async (url, options = {}) => {
+    for (let hop = 0; hop < 6; hop++) {
+      const response = await fetch(url, {
+        ...options,
+        redirect: "manual",
+        signal: AbortSignal.timeout(25_000),
+        headers: { ...options.headers, Cookie: [...cookies].map(([name, value]) => name + "=" + value).join("; ") },
+      });
+      for (const line of response.headers.getSetCookie()) {
+        const pair = line.split(";", 1)[0];
+        const at = pair.indexOf("=");
+        if (at < 1) continue;
+        const value = pair.slice(at + 1).trim();
+        if (value) cookies.set(pair.slice(0, at).trim(), value);
+        else cookies.delete(pair.slice(0, at).trim());
+      }
+      const location = response.headers.get("location");
+      if (response.status < 300 || response.status >= 400 || !location) {
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw Error("cổng trả mã " + response.status);
+        }
+        return { url, text: await response.text() };
+      }
+      await response.body?.cancel();
+      const next = new URL(location, url);
+      if (next.origin !== householdPortal || options.method === "POST") throw Error("cổng chuyển hướng bất thường");
+      url = next.href;
+    }
+    throw Error("cổng chuyển hướng quá nhiều lần");
+  };
+  const verificationToken = (html) => {
+    const input = /<input[^>]*name="__RequestVerificationToken"[^>]*>/i.exec(html)?.[0];
+    const token = /value="([^"]+)"/i.exec(input || "")?.[1];
+    if (!token) throw Error("không thấy mã xác minh");
+    return token;
+  };
+
+  try {
+    const loginPage = await request(householdPortal + "/dang-nhap");
+    const id = (name) => new RegExp("window\\.global\\." + name + "\\s*=\\s*(\\d+)").exec(loginPage.text)?.[1];
+    const token = verificationToken(loginPage.text);
+
+    stage = "gửi đăng nhập";
+    const answer = await request(householdPortal + "/DesktopModules/ICT/Common/API/User/DangNhap", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json;charset=utf-8",
+        Origin: householdPortal,
+        Referer: householdPortal + "/dang-nhap",
+        RequestVerificationToken: token,
+        TabId: id("tabId") || "272",
+        ModuleId: id("moduleId") || "1673",
+      },
+      body: JSON.stringify({ Username: username, Password: password, Remember: false }),
+    });
+    const result = answer.text ? JSON.parse(answer.text) : "";
+    if (typeof result === "string" && result) {
+      throw Object.assign(Error("cổng không chấp nhận tài khoản hoặc mật khẩu"), { rejected: true });
+    }
+
+    stage = "mở trang phiếu khảo sát";
+    const surveyPage = await request(householdSurveyPage);
+    if (new URL(surveyPage.url).pathname !== new URL(householdSurveyPage).pathname) {
+      throw Error("cổng chưa ghi nhận đăng nhập");
+    }
+    return {
+      Cookie: [...cookies].map(([name, value]) => name + "=" + value).join("; "),
+      RequestVerificationToken: verificationToken(surveyPage.text),
+      TabId: "766",
+      ModuleId: "4941",
+    };
+  } catch (error) {
+    const reason = error.name === "TimeoutError" ? "quá thời gian chờ"
+      : error instanceof TypeError ? "không kết nối được"
+      : error instanceof SyntaxError ? "phản hồi không đúng định dạng"
+      : error.message;
+    throw Object.assign(Error("Lỗi ở bước " + stage + " (" + reason + ")."), { rejected: error.rejected });
+  }
+}
+
+async function openHouseholdSession(username, password) {
+  try {
+    return await loginToHouseholdPortalByHttp(username, password);
+  } catch (error) {
+    console.error("Đăng nhập trực tiếp cổng khảo sát thất bại:", error.message);
+    // Sai tài khoản thì thử lại bằng trình duyệt cũng vô ích và có thể làm khóa tài khoản.
+    if (error.rejected) throw Error("Không lấy được phiên khảo sát. " + error.message);
+    try {
+      return await loginToHouseholdPortal(username, password);
+    } catch (browserError) {
+      throw Error("Đăng nhập trực tiếp: " + error.message + " Dùng trình duyệt: " + browserError.message);
+    }
+  }
 }
 
 const householdLoginStages = {
