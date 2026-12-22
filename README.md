@@ -7,7 +7,7 @@
 3. Mở Terminal → chạy `npm start` (hoặc nhấp đúp `START_WINDOWS.bat`). **Không cần `npm install`**.
 4. Mở **http://127.0.0.1:3000/** trên trình duyệt. **Không dùng Go Live / Live Server** vì phải chạy máy chủ Node.js để import và lưu dữ liệu chung.
 5. Nhấn **Quản trị / Import Excel**, đăng nhập bằng mật khẩu thử nghiệm: **BinhThanh@2026**.
-6. Chọn file Excel đúng mẫu `CDSXA_TKSoLuongVaThoiGianCapNhat1105.xlsx`. Chỉ cột A–D của xã được cập nhật; phân loại và phân công được giữ nguyên.
+6. Chọn file Excel đúng mẫu `CDSXA_TKSoLuongVaThoiGianCapNhat1105.xlsx`. Phân công được giữ nguyên. Phân loại chỉ được cập nhật khi file có cột Phân loại; mẫu 4 cột giữ nguyên phân loại đang lưu.
 7. Lần cập nhật hoàn tất được ghi trong `storage/csdl.sqlite`, và mọi trình duyệt truy cập **cùng máy chủ** sẽ đọc dữ liệu chung; tự tải số liệu mới sau mỗi 30 giây (hoặc F5).
 
 ## Thay đổi mật khẩu (quan trọng)

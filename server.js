@@ -4,7 +4,7 @@ const http = require("node:http"),
   path = require("node:path"),
   crypto = require("node:crypto");
 const { database, transaction, rows: queryRows, insertRows, itemColumns, initializeDatabase } = require("./postgres");
-const { parseStats, readXlsx } = require("./xlsx-reader");
+const { parseStats, readXlsx, excelDate } = require("./xlsx-reader");
 const envFile = path.join(__dirname, ".env");
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 const PORT = Number(process.env.PORT || 3000),
@@ -174,11 +174,12 @@ async function fetchStats() {
     codes.add(code);
     return { code, name, categoryFromExcel: category, quantity: row.quantity, updated: row.updated };
   });
-  return { items, reportDate: payload.reportDate.trim() };
+  return { items, reportDate: payload.reportDate.trim(), hasCategories: true };
 }
 
 async function importStats(result, filename) {
-  if (result.items.filter((item) => normalizeStatsCategory(item.categoryFromExcel)).length < 100) {
+  // Mẫu 4 cột không có phân loại: giữ nguyên phân loại đang lưu.
+  if (result.hasCategories && result.items.filter((item) => normalizeStatsCategory(item.categoryFromExcel)).length < 100) {
     throw Error("Nguồn thống kê thiếu dữ liệu phân loại.");
   }
   return transaction(async (client) => {
@@ -189,10 +190,10 @@ async function importStats(result, filename) {
 
     await client.query("UPDATE items SET active = 0");
     const updates = matched.map(({ code, name, quantity, updated, categoryFromExcel }) =>
-      ({ code, name, quantity, updated, category: normalizeStatsCategory(categoryFromExcel) }),
+      ({ code, name, quantity, updated, category: result.hasCategories ? normalizeStatsCategory(categoryFromExcel) : null }),
     );
     await client.query(
-      "UPDATE items AS i SET name = v.name, quantity = v.quantity, updated = v.updated, category = v.category, active = 1 " +
+      "UPDATE items AS i SET name = v.name, quantity = v.quantity, updated = v.updated, category = COALESCE(v.category, i.category), active = 1 " +
       "FROM jsonb_to_recordset($1::jsonb) AS v(code text, name text, quantity double precision, updated text, category text) " +
       "WHERE i.code = v.code", [JSON.stringify(updates)],
     );
@@ -251,7 +252,22 @@ async function importOwners(rows, filename) {
   });
 }
 
+function csvDelimiter(s) {
+  let quoted = false,
+    commas = 0,
+    semicolons = 0;
+  for (const c of s) {
+    if (c === '"') quoted = !quoted;
+    else if (quoted) continue;
+    else if (c === ",") commas++;
+    else if (c === ";") semicolons++;
+    else if ((c === "\n" || c === "\r") && commas + semicolons) break;
+  }
+  return semicolons > commas ? ";" : ",";
+}
+
 function parseCsv(s) {
+  const delimiter = csvDelimiter(s);
   let lines = [],
     row = [],
     field = "",
@@ -263,7 +279,7 @@ function parseCsv(s) {
         field += '"';
         i++;
       } else quoted = !quoted;
-    } else if ((c === "," || (c === ";" && !s.includes(","))) && !quoted) {
+    } else if (c === delimiter && !quoted) {
       row.push(field);
       field = "";
     } else if ((c === "\n" || c === "\r") && !quoted) {
@@ -308,8 +324,19 @@ async function seedCollectorAccounts(client, names) {
   await insertRows(client, "collector_accounts", ["collector_key", "name", "login_code"], accounts);
 }
 
+// Đưa ngày trong Excel về cùng dạng với API (YYYY-MM-DD HH:mm:ss) để so sánh được.
+function householdExcelDate(value) {
+  const text = excelDate(value);
+  const match = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(AM|PM))?)?$/i.exec(text);
+  if (!match) return text;
+  const [, day, month, year, hour = "0", minute = "00", second = "00", period] = match;
+  const hour24 = period ? (Number(hour) % 12) + (period.toUpperCase() === "PM" ? 12 : 0) : hour;
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${year}-${pad(month)}-${pad(day)} ${pad(hour24)}:${minute}:${second}`;
+}
+
 function importHouseholds(buffer) {
-  const rows = readXlsx(buffer);
+  const rows = readXlsx(buffer, 10);
   const headerIndex = rows.findIndex(
     (r) => householdKey(r[1]) === "id" && householdKey(r[6]) === "ap",
   );
@@ -319,7 +346,7 @@ function importHouseholds(buffer) {
   }
 
   return replaceHouseholds(
-    rows.slice(headerIndex + 1).map((r) => ({ id: r[1], hamlet: r[6], updated: r[9] })),
+    rows.slice(headerIndex + 1).map((r) => ({ id: r[1], hamlet: r[6], updated: householdExcelDate(r[9]) })),
   );
 }
 
