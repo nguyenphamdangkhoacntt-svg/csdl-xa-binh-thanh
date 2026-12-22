@@ -547,7 +547,7 @@ async function loginToHouseholdPortal(username, password) {
     browser = await chromium.launch(launchOptions);
     stage = "open-login-page";
     const page = await browser.newPage({ locale: "vi-VN" });
-    page.setDefaultTimeout(15_000);
+    page.setDefaultTimeout(30_000);
     await page.goto(loginUrl.href, { waitUntil: "domcontentloaded" });
     stage = "fill-login-form";
     const passwordInput = page.locator(
