@@ -776,11 +776,12 @@ async function loginToHouseholdPortal(username, password) {
   }
 }
 
-function syncHouseholds() {
+// freshLogin: lịch tự động đăng nhập mới để phiên còn hạn dài nhất cho giờ làm việc.
+function syncHouseholds({ freshLogin = false } = {}) {
   householdSyncTask ??= claimHouseholdSync()
     .then(async () => {
       try {
-        const result = await fetchAndReplaceHouseholds();
+        const result = await fetchAndReplaceHouseholds(freshLogin);
         await setHouseholdSyncStatus({ phase: "done", count: result.imported, completedAt: new Date().toISOString() });
         return result;
       } catch (error) {
@@ -808,7 +809,7 @@ async function fetchFirstHouseholdPage(headers, signal) {
   };
 }
 
-async function openHouseholdSurvey() {
+async function openHouseholdSurvey(freshLogin) {
   const open = async (session) => {
     const headers = {
       Accept: "application/json",
@@ -820,6 +821,16 @@ async function openHouseholdSurvey() {
   };
   // Lấy thẳng từ API bằng phiên đã lưu; chỉ đăng nhập khi phiên không còn dùng được.
   const saved = await loadHouseholdSession();
+  if (saved && freshLogin) {
+    let session;
+    try {
+      session = await householdSessionHeaders();
+    } catch (error) {
+      console.error("Không lấy được phiên mới, dùng phiên đã lưu:", error.message);
+      session = saved;
+    }
+    return open(session);
+  }
   if (saved) {
     try {
       const survey = await open(saved);
@@ -831,9 +842,9 @@ async function openHouseholdSurvey() {
   return open(await householdSessionHeaders());
 }
 
-async function fetchAndReplaceHouseholds() {
+async function fetchAndReplaceHouseholds(freshLogin) {
   try {
-    return await fetchAndReplaceHouseholdsOnce();
+    return await fetchAndReplaceHouseholdsOnce(freshLogin);
   } catch (error) {
     if (!error.inconsistent) throw error;
     // Có phiếu mới phát sinh trong lúc tải làm lệch trang: tải lại từ đầu một lần.
@@ -843,9 +854,9 @@ async function fetchAndReplaceHouseholds() {
   }
 }
 
-async function fetchAndReplaceHouseholdsOnce() {
+async function fetchAndReplaceHouseholdsOnce(freshLogin = false) {
   const startedAt = Date.now();
-  const { headers, signal, result: first, requested } = await openHouseholdSurvey();
+  const { headers, signal, result: first, requested } = await openHouseholdSurvey(freshLogin);
   const fetchStartedAt = Date.now();
   const total = first?.TotalRows;
   if (!Number.isSafeInteger(total) || total < 1 || !Array.isArray(first.Datas) || !first.Datas.length) {
@@ -1192,7 +1203,7 @@ async function serve(req, res) {
     if (secret ? req.headers.authorization !== "Bearer " + secret : !/^vercel-cron\//.test(req.headers["user-agent"] || "")) {
       return json(res, 401, { error: "Chỉ dành cho lịch tự động." });
     }
-    return json(res, 200, await syncHouseholds());
+    return json(res, 200, await syncHouseholds({ freshLogin: true }));
   }
   if (p === "/api/import/households/sync" && req.method === "POST") {
     if (!householdSyncTask) {
