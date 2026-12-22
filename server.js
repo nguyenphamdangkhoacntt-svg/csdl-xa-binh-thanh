@@ -439,6 +439,10 @@ const householdFilters = {
   DenNgay_NgayTao: "", TuNgay_NgayCapNhat: "", DenNgay_NgayCapNhat: "",
 };
 const householdCutoffId = "545553";
+const householdPageSize = 100;
+const householdSafePageSize = 10;
+const householdConcurrency = 4;
+let householdLoginHeaders = null;
 let householdSyncTask = null;
 let nextPublicHouseholdSyncAt = 0;
 let householdSyncStatus = { phase: "idle" };
@@ -474,7 +478,10 @@ async function fetchHouseholdPage(page, pageSize, headers, signal) {
     return await response.json();
   } catch (error) {
     if (error.message === "session") {
-      throw Error("Cổng khảo sát từ chối phiên. Kiểm tra cookie phiên và mã xác minh trên máy chủ.");
+      throw Object.assign(
+        Error("Cổng khảo sát từ chối phiên. Kiểm tra cookie phiên và mã xác minh trên máy chủ."),
+        { sessionRejected: true },
+      );
     }
     throw Error("Không đọc được trang " + page + " từ API khảo sát hộ gia đình.");
   }
@@ -485,7 +492,8 @@ async function householdSessionHeaders() {
   const password = process.env.HOUSEHOLD_PORTAL_PASSWORD;
   if (username || password) {
     if (!username || !password) throw Error("Cần cấu hình đầy đủ tài khoản và mật khẩu cổng khảo sát.");
-    return loginToHouseholdPortal(username, password);
+    householdLoginHeaders ??= await loginToHouseholdPortal(username, password);
+    return householdLoginHeaders;
   }
 
   const session = process.env.HOUSEHOLD_API_COOKIE?.trim();
@@ -530,6 +538,9 @@ async function loginToHouseholdPortal(username, password) {
     stage = "open-login-page";
     const page = await browser.newPage({ locale: "vi-VN" });
     page.setDefaultTimeout(15_000);
+    await page.route("**/*", (route) =>
+      ["image", "media", "font"].includes(route.request().resourceType()) ? route.abort() : route.continue(),
+    );
     await page.goto(loginUrl.href, { waitUntil: "domcontentloaded" });
     stage = "fill-login-form";
     const passwordInput = page.locator(
@@ -599,24 +610,59 @@ function syncHouseholds() {
   return householdSyncTask;
 }
 
+// Xin trang lớn trước; nếu cổng từ chối thì quay về cỡ trang cũ.
+async function fetchFirstHouseholdPage(headers, signal) {
+  try {
+    const result = await fetchHouseholdPage(1, householdPageSize, headers, signal);
+    if (Array.isArray(result?.Datas) && result.Datas.length) return { result, requested: householdPageSize };
+  } catch (error) {
+    if (error.sessionRejected || signal.aborted) throw error;
+  }
+  return {
+    result: await fetchHouseholdPage(1, householdSafePageSize, headers, signal),
+    requested: householdSafePageSize,
+  };
+}
+
+async function openHouseholdSurvey() {
+  const reused = householdLoginHeaders !== null;
+  const open = async () => {
+    const headers = {
+      Accept: "application/json",
+      ...await householdSessionHeaders(),
+      Referer: householdSurveyPage,
+    };
+    const signal = AbortSignal.timeout(120_000);
+    return { headers, signal, ...await fetchFirstHouseholdPage(headers, signal) };
+  };
+  try {
+    return await open();
+  } catch (error) {
+    householdLoginHeaders = null;
+    if (!reused) throw error;
+    // Phiên giữ từ lần trước có thể đã hết hạn: đăng nhập lại một lần.
+    return open();
+  }
+}
+
 async function fetchAndReplaceHouseholds() {
   householdSyncStatus = { phase: "connecting" };
-  const headers = {
-    Accept: "application/json",
-    ...await householdSessionHeaders(),
-    Referer: householdSurveyPage,
-  };
-  householdSyncStatus = { phase: "fetching", count: 0, total: null };
-  const pageSize = 10;
-  const signal = AbortSignal.timeout(120_000);
+  const startedAt = Date.now();
+  const { headers, signal, result: first, requested } = await openHouseholdSurvey();
+  const fetchStartedAt = Date.now();
+  const total = first?.TotalRows;
+  if (!Number.isSafeInteger(total) || total < 1 || !Array.isArray(first.Datas) || !first.Datas.length) {
+    throw Error("API trả về số phiếu không nhất quán tại trang 1.");
+  }
+  // Cổng có thể tự giới hạn cỡ trang; khi đó dùng đúng số phiếu cổng trả về.
+  const pageSize = first.Datas.length < Math.min(requested, total) ? first.Datas.length : requested;
+  const pageCount = Math.ceil(total / pageSize);
   const records = [];
   const ids = new Set();
-  let total;
-  for (let page = 1; total === undefined || records.length < total; page++) {
-    const result = await fetchHouseholdPage(page, pageSize, headers, signal);
-    total ??= result?.TotalRows;
-    if (!Number.isSafeInteger(total) || total < 1 || total !== result?.TotalRows ||
-        !Array.isArray(result.Datas) ||
+
+  // Trả về true khi gặp phiếu mốc. Các trang luôn được xử lý đúng thứ tự.
+  const addPage = (page, result) => {
+    if (result?.TotalRows !== total || !Array.isArray(result.Datas) ||
         result.Datas.length !== Math.min(pageSize, total - records.length)) {
       throw Error("API trả về số phiếu không nhất quán tại trang " + page + ".");
     }
@@ -636,14 +682,33 @@ async function fetchAndReplaceHouseholds() {
         householdName: typeof row.HGD_TenHo === "string" ? row.HGD_TenHo : "",
         address: typeof row.HGD_DiaChi === "string" ? row.HGD_DiaChi : "",
       });
-      if (id === householdCutoffId) {
-        householdSyncStatus = { phase: "saving", count: records.length, total: records.length };
-        return replaceHouseholds(records, "api");
-      }
+      if (id === householdCutoffId) return true;
     }
     householdSyncStatus = { phase: "fetching", count: records.length, total: null };
+    return false;
+  };
+
+  let found = addPage(1, first);
+  for (let page = 2; !found && page <= pageCount; page += householdConcurrency) {
+    const pages = Array.from({ length: Math.min(householdConcurrency, pageCount - page + 1) }, (_, i) => page + i);
+    const results = await Promise.all(pages.map((n) => fetchHouseholdPage(n, pageSize, headers, signal)));
+    for (let i = 0; i < pages.length && !found; i++) found = addPage(pages[i], results[i]);
   }
-  throw Error("Không tìm thấy phiếu mốc " + householdCutoffId + ". Dữ liệu đang lưu được giữ nguyên.");
+  if (!found) {
+    throw Error("Không tìm thấy phiếu mốc " + householdCutoffId + ". Dữ liệu đang lưu được giữ nguyên.");
+  }
+
+  const savingAt = Date.now();
+  householdSyncStatus = { phase: "saving", count: records.length, total: records.length };
+  const saved = await replaceHouseholds(records, "api");
+  console.log("Đồng bộ hộ gia đình:", {
+    phieu: records.length,
+    coTrang: pageSize,
+    ketNoiMs: fetchStartedAt - startedAt,
+    taiMs: savingAt - fetchStartedAt,
+    luuMs: Date.now() - savingAt,
+  });
+  return saved;
 }
 
 function startHouseholdAutoSync() {
