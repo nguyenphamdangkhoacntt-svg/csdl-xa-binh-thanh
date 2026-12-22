@@ -442,7 +442,6 @@ const householdCutoffId = "545553";
 const householdPageSize = 100;
 const householdSafePageSize = 10;
 const householdConcurrency = 4;
-let householdLoginHeaders = null;
 let householdSyncTask = null;
 let nextPublicHouseholdSyncAt = 0;
 const householdActivePhases = ["connecting", "fetching", "saving"];
@@ -521,13 +520,52 @@ async function fetchHouseholdPage(page, pageSize, headers, signal) {
   }
 }
 
+// Phiên cổng được mã hóa bằng khóa suy ra từ tài khoản cổng; đổi mật khẩu thì phiên cũ tự vô hiệu.
+function householdSessionKey() {
+  const username = process.env.HOUSEHOLD_PORTAL_USERNAME;
+  const password = process.env.HOUSEHOLD_PORTAL_PASSWORD;
+  if (!username || !password) return null;
+  return deriveCollectorPassword(password, "household-portal-session:" + username, 32);
+}
+
+async function saveHouseholdSession(headers) {
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", await householdSessionKey(), iv);
+    const body = Buffer.concat([cipher.update(JSON.stringify(headers), "utf8"), cipher.final()]);
+    await database().query(
+      "INSERT INTO household_portal_session (id, sealed, saved_at) VALUES (1, $1, now()) " +
+      "ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed, saved_at = excluded.saved_at",
+      [Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64")],
+    );
+  } catch (error) {
+    console.error("Không lưu được phiên cổng khảo sát:", error.message);
+  }
+}
+
+async function loadHouseholdSession() {
+  try {
+    const key = await householdSessionKey();
+    if (!key) return null;
+    const [row] = await queryRows(database(), "SELECT sealed FROM household_portal_session WHERE id = 1");
+    if (!row) return null;
+    const sealed = Buffer.from(row.sealed, "base64");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, sealed.subarray(0, 12), { authTagLength: 16 });
+    decipher.setAuthTag(sealed.subarray(12, 28));
+    return JSON.parse(Buffer.concat([decipher.update(sealed.subarray(28)), decipher.final()]).toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
 async function householdSessionHeaders() {
   const username = process.env.HOUSEHOLD_PORTAL_USERNAME;
   const password = process.env.HOUSEHOLD_PORTAL_PASSWORD;
   if (username || password) {
     if (!username || !password) throw Error("Cần cấu hình đầy đủ tài khoản và mật khẩu cổng khảo sát.");
-    householdLoginHeaders ??= await openHouseholdSession(username, password);
-    return householdLoginHeaders;
+    const headers = await openHouseholdSession(username, password);
+    await saveHouseholdSession(headers);
+    return headers;
   }
 
   const session = process.env.HOUSEHOLD_API_COOKIE?.trim();
@@ -771,24 +809,26 @@ async function fetchFirstHouseholdPage(headers, signal) {
 }
 
 async function openHouseholdSurvey() {
-  const reused = householdLoginHeaders !== null;
-  const open = async () => {
+  const open = async (session) => {
     const headers = {
       Accept: "application/json",
-      ...await householdSessionHeaders(),
+      ...session,
       Referer: householdSurveyPage,
     };
     const signal = AbortSignal.timeout(120_000);
     return { headers, signal, ...await fetchFirstHouseholdPage(headers, signal) };
   };
-  try {
-    return await open();
-  } catch (error) {
-    householdLoginHeaders = null;
-    if (!reused) throw error;
-    // Phiên giữ từ lần trước có thể đã hết hạn: đăng nhập lại một lần.
-    return open();
+  // Lấy thẳng từ API bằng phiên đã lưu; chỉ đăng nhập khi phiên không còn dùng được.
+  const saved = await loadHouseholdSession();
+  if (saved) {
+    try {
+      const survey = await open(saved);
+      if (survey.result?.TotalRows > 0 && survey.result.Datas?.length) return survey;
+    } catch (error) {
+      console.log("Phiên cổng đã lưu không dùng được, đăng nhập lại:", error.message);
+    }
   }
+  return open(await householdSessionHeaders());
 }
 
 async function fetchAndReplaceHouseholds() {
