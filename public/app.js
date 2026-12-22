@@ -781,6 +781,15 @@ function renderHouseholds() {
 $("hhHamletFilter").addEventListener("change", renderHouseholds);
 
 let householdSyncStatusLoading = false;
+let householdSyncTimer;
+// Hỏi nhanh khi đang đồng bộ, còn lại 30 giây một lần.
+function scheduleHouseholdSyncStatus(active) {
+  clearTimeout(householdSyncTimer);
+  householdSyncTimer = setTimeout(() => {
+    if (document.hidden) scheduleHouseholdSyncStatus(false);
+    else void refreshHouseholdSyncStatus();
+  }, active ? 1500 : 30000);
+}
 let lastHouseholdSyncSeen;
 
 function renderHouseholdSyncStatus(status) {
@@ -791,7 +800,8 @@ function renderHouseholdSyncStatus(status) {
       ? `Đã tải ${hhNumber(count)} phiếu…`
       : "Đã xác thực. Đang tải trang đầu tiên…",
     saving: "Đang lưu dữ liệu đã tải…",
-    done: `Đã đồng bộ ${hhNumber(count)} phiếu khảo sát hộ gia đình.`,
+    done: `Đã đồng bộ ${hhNumber(count)} phiếu khảo sát hộ gia đình` +
+      (status.completedAt ? " lúc " + new Date(status.completedAt).toLocaleString("vi-VN") : "") + ".",
     error: "Đồng bộ thất bại: " + (message || "Lỗi xử lý"),
   }[phase] || "";
   const progress = $("householdSyncProgress");
@@ -811,8 +821,10 @@ function renderHouseholdSyncStatus(status) {
 async function refreshHouseholdSyncStatus() {
   if (householdSyncStatusLoading) return;
   householdSyncStatusLoading = true;
+  let active = false;
   try {
     const status = await api("/api/import/households/sync/status");
+    active = ["connecting", "fetching", "saving"].includes(status.phase);
     if (status.phase !== "idle" || !$("syncHouseholdsBtn").disabled) {
       renderHouseholdSyncStatus(status);
     }
@@ -826,6 +838,7 @@ async function refreshHouseholdSyncStatus() {
     // The next status check can recover from a temporary connection failure.
   } finally {
     householdSyncStatusLoading = false;
+    scheduleHouseholdSyncStatus(active || $("syncHouseholdsBtn").disabled);
   }
 }
 
@@ -833,15 +846,20 @@ $("syncHouseholdsBtn").onclick = async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
   renderHouseholdSyncStatus({ phase: "connecting" });
+  scheduleHouseholdSyncStatus(true);
+  let failed = false;
   try {
     const result = await api("/api/import/households/sync", { method: "POST" });
     renderHouseholdSyncStatus({ phase: "done", count: result.imported });
   } catch (error) {
+    failed = true;
     renderHouseholdSyncStatus({ phase: "error", message: error.message });
     notify(error.message);
   } finally {
     button.disabled = false;
-    void refreshHouseholdSyncStatus();
+    // Giữ thông báo lỗi trên màn hình, trừ khi một lượt khác đang chạy.
+    if (failed) scheduleHouseholdSyncStatus(false);
+    else void refreshHouseholdSyncStatus();
   }
 };
 
@@ -936,9 +954,6 @@ quản trị viên khai báo.`;
 
 void loadCollectors();
 void refreshHouseholdSyncStatus();
-setInterval(() => {
-  if (!document.hidden) void refreshHouseholdSyncStatus();
-}, 1500);
 
 loadHouseholds().catch((e) => {
   $("hhNote").textContent = "Không tải được thống kê hộ gia đình: " + e.message;

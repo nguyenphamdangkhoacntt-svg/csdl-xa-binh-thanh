@@ -445,7 +445,41 @@ const householdConcurrency = 4;
 let householdLoginHeaders = null;
 let householdSyncTask = null;
 let nextPublicHouseholdSyncAt = 0;
-let householdSyncStatus = { phase: "idle" };
+const householdActivePhases = ["connecting", "fetching", "saving"];
+
+// Trạng thái nằm trong cơ sở dữ liệu vì trên Vercel mỗi lượt gọi có thể vào một máy chủ khác nhau.
+async function setHouseholdSyncStatus(status) {
+  try {
+    await database().query("UPDATE household_sync SET status = $1::jsonb, updated_at = now() WHERE id = 1", [JSON.stringify(status)]);
+  } catch (error) {
+    console.error("Không ghi được trạng thái đồng bộ:", error.message);
+  }
+}
+
+// Chỉ một lượt đồng bộ được chạy; lượt im lặng quá 3 phút coi như đã bị ngắt.
+async function claimHouseholdSync() {
+  await ensureDatabase();
+  const claimed = await queryRows(database(), `
+    INSERT INTO household_sync (id, status, updated_at) VALUES (1, $1::jsonb, now())
+    ON CONFLICT (id) DO UPDATE SET status = excluded.status, updated_at = now()
+    WHERE NOT (household_sync.status->>'phase' = ANY($2::text[])) OR household_sync.updated_at < now() - interval '3 minutes'
+    RETURNING id
+  `, [JSON.stringify({ phase: "connecting" }), householdActivePhases]);
+  if (!claimed.length) {
+    throw Object.assign(Error("Đang có một lượt đồng bộ khác. Vui lòng chờ hoàn tất."), { status: 409 });
+  }
+}
+
+async function readHouseholdSyncStatus() {
+  await ensureDatabase();
+  const [row] = await queryRows(database(),
+    "SELECT status, updated_at < now() - interval '3 minutes' AS stale FROM household_sync WHERE id = 1");
+  if (!row) return { phase: "idle" };
+  if (row.stale && householdActivePhases.includes(row.status.phase)) {
+    return { phase: "error", message: "Lượt đồng bộ trước bị ngắt giữa chừng. Hãy đồng bộ lại." };
+  }
+  return row.status;
+}
 
 function householdApiDate(value) {
   if (value == null || value === "") return "";
@@ -705,14 +739,16 @@ async function loginToHouseholdPortal(username, password) {
 }
 
 function syncHouseholds() {
-  householdSyncTask ??= fetchAndReplaceHouseholds()
-    .then((result) => {
-      householdSyncStatus = { phase: "done", count: result.imported, completedAt: new Date().toISOString() };
-      return result;
-    })
-    .catch((error) => {
-      householdSyncStatus = { phase: "error", message: error.message };
-      throw error;
+  householdSyncTask ??= claimHouseholdSync()
+    .then(async () => {
+      try {
+        const result = await fetchAndReplaceHouseholds();
+        await setHouseholdSyncStatus({ phase: "done", count: result.imported, completedAt: new Date().toISOString() });
+        return result;
+      } catch (error) {
+        await setHouseholdSyncStatus({ phase: "error", message: error.message });
+        throw error;
+      }
     })
     .finally(() => {
       householdSyncTask = null;
@@ -756,7 +792,18 @@ async function openHouseholdSurvey() {
 }
 
 async function fetchAndReplaceHouseholds() {
-  householdSyncStatus = { phase: "connecting" };
+  try {
+    return await fetchAndReplaceHouseholdsOnce();
+  } catch (error) {
+    if (!error.inconsistent) throw error;
+    // Có phiếu mới phát sinh trong lúc tải làm lệch trang: tải lại từ đầu một lần.
+    console.log("Danh sách phiếu thay đổi khi đang tải, thử lại:", error.message);
+    await setHouseholdSyncStatus({ phase: "connecting" });
+    return fetchAndReplaceHouseholdsOnce();
+  }
+}
+
+async function fetchAndReplaceHouseholdsOnce() {
   const startedAt = Date.now();
   const { headers, signal, result: first, requested } = await openHouseholdSurvey();
   const fetchStartedAt = Date.now();
@@ -769,20 +816,31 @@ async function fetchAndReplaceHouseholds() {
   const pageCount = Math.ceil(total / pageSize);
   const records = [];
   const ids = new Set();
+  const cutoff = Number(householdCutoffId);
+  let previousId = Infinity;
+  let newestFirst = true;
 
   // Trả về true khi gặp phiếu mốc. Các trang luôn được xử lý đúng thứ tự.
   const addPage = (page, result) => {
     if (result?.TotalRows !== total || !Array.isArray(result.Datas) ||
         result.Datas.length !== Math.min(pageSize, total - records.length)) {
-      throw Error("API trả về số phiếu không nhất quán tại trang " + page + ".");
+      throw Object.assign(Error("API trả về số phiếu không nhất quán tại trang " + page + "."), { inconsistent: true });
     }
     for (const row of result.Datas) {
       const id = String(row?.PhieuKhaoSatId ?? "").trim();
       const hamlet = typeof row?.TenAp === "string" ? householdName(row.TenAp) : "";
-      if (!/^[1-9]\d*$/.test(id) || !hamlet || ids.has(id) ||
-          String(row.Xa) !== householdFilters.Xa || String(row.Tinh) !== householdFilters.Tinh) {
-        throw Error("API trả về phiếu thiếu thông tin, trùng mã hoặc sai địa bàn tại trang " + page + ".");
+      if (ids.has(id)) {
+        throw Object.assign(Error("API trả về phiếu trùng mã tại trang " + page + "."), { inconsistent: true });
       }
+      if (!/^[1-9]\d*$/.test(id) || !hamlet ||
+          String(row.Xa) !== householdFilters.Xa || String(row.Tinh) !== householdFilters.Tinh) {
+        throw Error("API trả về phiếu thiếu thông tin hoặc sai địa bàn tại trang " + page + ".");
+      }
+      // Phiếu mốc có thể đã bị xóa: khi danh sách xếp mới trước, gặp mã nhỏ hơn mốc là đã lấy đủ.
+      const number = Number(id);
+      newestFirst &&= number < previousId;
+      previousId = number;
+      if (newestFirst && number < cutoff && records.length) return true;
       ids.add(id);
       records.push({
         id,
@@ -794,22 +852,27 @@ async function fetchAndReplaceHouseholds() {
       });
       if (id === householdCutoffId) return true;
     }
-    householdSyncStatus = { phase: "fetching", count: records.length, total: null };
     return false;
   };
 
   let found = addPage(1, first);
+  let reportedAt = Date.now();
+  await setHouseholdSyncStatus({ phase: "fetching", count: records.length, total: null });
   for (let page = 2; !found && page <= pageCount; page += householdConcurrency) {
     const pages = Array.from({ length: Math.min(householdConcurrency, pageCount - page + 1) }, (_, i) => page + i);
     const results = await Promise.all(pages.map((n) => fetchHouseholdPage(n, pageSize, headers, signal)));
     for (let i = 0; i < pages.length && !found; i++) found = addPage(pages[i], results[i]);
+    if (Date.now() - reportedAt > 1000) {
+      reportedAt = Date.now();
+      await setHouseholdSyncStatus({ phase: "fetching", count: records.length, total: null });
+    }
   }
   if (!found) {
     throw Error("Không tìm thấy phiếu mốc " + householdCutoffId + ". Dữ liệu đang lưu được giữ nguyên.");
   }
 
   const savingAt = Date.now();
-  householdSyncStatus = { phase: "saving", count: records.length, total: records.length };
+  await setHouseholdSyncStatus({ phase: "saving", count: records.length, total: records.length });
   const saved = await replaceHouseholds(records, "api");
   console.log("Đồng bộ hộ gia đình:", {
     phieu: records.length,
@@ -822,6 +885,8 @@ async function fetchAndReplaceHouseholds() {
 }
 
 function startHouseholdAutoSync() {
+  // Trên Vercel lịch chạy do vercel.json (crons) đảm nhiệm.
+  if (process.env.VERCEL === "1") return;
   if (!process.env.HOUSEHOLD_PORTAL_USERNAME || !process.env.HOUSEHOLD_PORTAL_PASSWORD) return;
   const minutes = Number(process.env.HOUSEHOLD_SYNC_INTERVAL_MINUTES ?? 60);
   if (minutes === 0) return;
@@ -1080,7 +1145,14 @@ async function serve(req, res) {
   }
 
   if (p === "/api/import/households/sync/status" && req.method === "GET") {
-    return json(res, 200, householdSyncStatus);
+    return json(res, 200, await readHouseholdSyncStatus());
+  }
+  if (p === "/api/cron/households" && req.method === "GET") {
+    const secret = process.env.CRON_SECRET;
+    if (secret ? req.headers.authorization !== "Bearer " + secret : !/^vercel-cron\//.test(req.headers["user-agent"] || "")) {
+      return json(res, 401, { error: "Chỉ dành cho lịch tự động." });
+    }
+    return json(res, 200, await syncHouseholds());
   }
   if (p === "/api/import/households/sync" && req.method === "POST") {
     if (!householdSyncTask) {

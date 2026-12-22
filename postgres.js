@@ -73,6 +73,9 @@ async function createSchema(client) {
     CREATE TABLE IF NOT EXISTS household_targets (
       hamlet_key TEXT PRIMARY KEY, hamlet_name TEXT NOT NULL, target INTEGER NOT NULL CHECK (target >= 0)
     );
+    CREATE TABLE IF NOT EXISTS household_sync (
+      id INTEGER PRIMARY KEY CHECK (id = 1), status JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
     ALTER TABLE household_records
       ADD COLUMN IF NOT EXISTS collector_key TEXT,
