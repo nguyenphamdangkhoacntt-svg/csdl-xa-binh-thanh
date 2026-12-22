@@ -502,6 +502,16 @@ async function householdSessionHeaders() {
   return { Cookie: session, RequestVerificationToken: token, TabId: "766", ModuleId: "4941" };
 }
 
+const householdLoginStages = {
+  "prepare-browser": "chuẩn bị trình duyệt trên máy chủ",
+  "launch-browser": "khởi động trình duyệt trên máy chủ",
+  "open-login-page": "mở trang đăng nhập của cổng",
+  "fill-login-form": "điền biểu mẫu đăng nhập",
+  "submit-login-form": "gửi đăng nhập (kiểm tra tài khoản, mật khẩu cổng)",
+  "wait-for-survey-response": "chờ cổng trả danh sách phiếu sau khi đăng nhập",
+  "read-session-headers": "đọc phiên khảo sát",
+};
+
 async function loginToHouseholdPortal(username, password) {
   let chromium;
   try {
@@ -538,9 +548,6 @@ async function loginToHouseholdPortal(username, password) {
     stage = "open-login-page";
     const page = await browser.newPage({ locale: "vi-VN" });
     page.setDefaultTimeout(15_000);
-    await page.route("**/*", (route) =>
-      ["image", "media", "font"].includes(route.request().resourceType()) ? route.abort() : route.continue(),
-    );
     await page.goto(loginUrl.href, { waitUntil: "domcontentloaded" });
     stage = "fill-login-form";
     const passwordInput = page.locator(
@@ -570,8 +577,8 @@ async function loginToHouseholdPortal(username, password) {
             response.request().method() !== "GET") return false;
         surveyStatus = response.status();
         return response.ok();
-      }),
-      page.goto(householdSurveyPage, { waitUntil: "domcontentloaded" }),
+      }, { timeout: 45_000 }),
+      page.goto(householdSurveyPage, { waitUntil: "domcontentloaded", timeout: 45_000 }),
     ]);
     stage = "read-session-headers";
     const headers = await response.request().allHeaders();
@@ -588,7 +595,9 @@ async function loginToHouseholdPortal(username, password) {
       errorType: error?.name === "TimeoutError" ? "timeout" : "error",
       surveyStatus,
     });
-    throw Error("Không đăng nhập được hoặc chưa nhận được phiên khảo sát. Kiểm tra tài khoản, trang đăng nhập và cấu hình Playwright.");
+    throw Error("Không lấy được phiên khảo sát. Lỗi ở bước: " + householdLoginStages[stage] +
+      (error?.name === "TimeoutError" ? " (quá thời gian chờ)" : "") +
+      (surveyStatus ? " (cổng trả mã " + surveyStatus + ")" : "") + ".");
   } finally {
     await browser?.close().catch(() => {});
   }
